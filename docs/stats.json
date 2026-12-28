@@ -1,14 +1,14 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-27T15:28:22.101Z",
-  "repository": "Chaython/volumecontrol",
+  "generatedAt": "2026-12-28T17:48:00.945Z",
+  "repository": "moodynooby/modern-volume-booster",
   "firefox": {
     "status": "available",
     "addonName": {
       "en-CA": "Volume Control [Boost volume]"
     },
-    "averageDailyUsers": 80798,
-    "weeklyDownloads": 3944,
+    "averageDailyUsers": 80305,
+    "weeklyDownloads": 4070,
     "rating": 3.8433,
     "url": "https://addons.mozilla.org/en-US/firefox/addon/volume-control-boost-volume/"
   },
@@ -25,198 +25,20 @@
   },
   "github": {
     "status": "available",
-    "stars": 109,
-    "forks": 17,
-    "watchers": 3,
-    "url": "https://github.com/Chaython/volumecontrol",
+    "stars": 0,
+    "forks": 0,
+    "watchers": 0,
+    "url": "https://github.com/moodynooby/modern-volume-booster",
     "traffic": {
-      "status": "available",
-      "views": [
-        {
-          "timestamp": "2026-12-13T00:00:00Z",
-          "count": 11,
-          "uniques": 9
-        },
-        {
-          "timestamp": "2026-12-14T00:00:00Z",
-          "count": 4,
-          "uniques": 3
-        },
-        {
-          "timestamp": "2026-12-15T00:00:00Z",
-          "count": 7,
-          "uniques": 4
-        },
-        {
-          "timestamp": "2026-12-16T00:00:00Z",
-          "count": 20,
-          "uniques": 10
-        },
-        {
-          "timestamp": "2026-12-17T00:00:00Z",
-          "count": 5,
-          "uniques": 5
-        },
-        {
-          "timestamp": "2026-12-18T00:00:00Z",
-          "count": 8,
-          "uniques": 6
-        },
-        {
-          "timestamp": "2026-12-19T00:00:00Z",
-          "count": 7,
-          "uniques": 3
-        },
-        {
-          "timestamp": "2026-12-20T00:00:00Z",
-          "count": 7,
-          "uniques": 7
-        },
-        {
-          "timestamp": "2026-12-21T00:00:00Z",
-          "count": 8,
-          "uniques": 8
-        },
-        {
-          "timestamp": "2026-12-22T00:00:00Z",
-          "count": 25,
-          "uniques": 12
-        },
-        {
-          "timestamp": "2026-12-23T00:00:00Z",
-          "count": 10,
-          "uniques": 8
-        },
-        {
-          "timestamp": "2026-12-24T00:00:00Z",
-          "count": 8,
-          "uniques": 6
-        },
-        {
-          "timestamp": "2026-12-25T00:00:00Z",
-          "count": 21,
-          "uniques": 13
-        },
-        {
-          "timestamp": "2026-12-26T00:00:00Z",
-          "count": 6,
-          "uniques": 6
-        }
-      ],
-      "totalViews": 147,
-      "uniqueVisitors": 93,
-      "clones": [
-        {
-          "timestamp": "2026-12-13T00:00:00Z",
-          "count": 12,
-          "uniques": 7
-        },
-        {
-          "timestamp": "2026-12-14T00:00:00Z",
-          "count": 5,
-          "uniques": 5
-        },
-        {
-          "timestamp": "2026-12-15T00:00:00Z",
-          "count": 27,
-          "uniques": 17
-        },
-        {
-          "timestamp": "2026-12-16T00:00:00Z",
-          "count": 22,
-          "uniques": 12
-        },
-        {
-          "timestamp": "2026-12-17T00:00:00Z",
-          "count": 7,
-          "uniques": 6
-        },
-        {
-          "timestamp": "2026-12-18T00:00:00Z",
-          "count": 11,
-          "uniques": 8
-        },
-        {
-          "timestamp": "2026-12-19T00:00:00Z",
-          "count": 25,
-          "uniques": 17
-        },
-        {
-          "timestamp": "2026-12-20T00:00:00Z",
-          "count": 50,
-          "uniques": 23
-        },
-        {
-          "timestamp": "2026-12-21T00:00:00Z",
-          "count": 52,
-          "uniques": 23
-        },
-        {
-          "timestamp": "2026-12-22T00:00:00Z",
-          "count": 97,
-          "uniques": 40
-        },
-        {
-          "timestamp": "2026-12-23T00:00:00Z",
-          "count": 10,
-          "uniques": 8
-        },
-        {
-          "timestamp": "2026-12-24T00:00:00Z",
-          "count": 23,
-          "uniques": 14
-        },
-        {
-          "timestamp": "2026-12-25T00:00:00Z",
-          "count": 12,
-          "uniques": 8
-        },
-        {
-          "timestamp": "2026-12-26T00:00:00Z",
-          "count": 29,
-          "uniques": 16
-        }
-      ],
-      "totalClones": 382,
-      "uniqueCloners": 172,
-      "referrers": [
-        {
-          "referrer": "Google",
-          "count": 14,
-          "uniques": 10
-        },
-        {
-          "referrer": "github.com",
-          "count": 5,
-          "uniques": 4
-        },
-        {
-          "referrer": "prod.outgoing.prod.webservices.mozgcp.net",
-          "count": 4,
-          "uniques": 3
-        },
-        {
-          "referrer": "search.brave.com",
-          "count": 4,
-          "uniques": 2
-        },
-        {
-          "referrer": "chatgpt.com",
-          "count": 3,
-          "uniques": 2
-        },
-        {
-          "referrer": "DuckDuckGo",
-          "count": 1,
-          "uniques": 1
-        },
-        {
-          "referrer": "addons.mozilla.org",
-          "count": 1,
-          "uniques": 1
-        }
-      ],
-      "error": null
+      "status": "needs_token",
+      "views": [],
+      "totalViews": null,
+      "uniqueVisitors": null,
+      "clones": [],
+      "totalClones": null,
+      "uniqueCloners": null,
+      "referrers": [],
+      "error": "Configure GH_TRAFFIC_TOKEN with repository Administration: read permission."
     }
   }
 }
