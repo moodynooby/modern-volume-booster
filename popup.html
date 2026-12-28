@@ -13,7 +13,8 @@
 <body>
     <div id="popup-content">
         <div class="exclusion-message hidden">
-            Volume Control is disabled for this site.
+            <div class="exclusion-title">BoomRotary is disabled for this site.</div>
+            <div class="exclusion-detail"></div>
         </div>
 
         <div class="top-controls">
@@ -38,16 +39,49 @@
                     </div>
                 </div>
                 <div class="dial-center">
-                    <input type="text" id="volume-text" value="100%" aria-label="Volume in percentage" />
+                    <input type="text" id="volume-text" value="100%" aria-label="Volume in percentage" aria-describedby="volume-limit-note volume-boost-warning" />
                 </div>
             </div>
             <p id="volume-limit-note" class="volume-limit-note hidden" role="status">
-                Boosting and mono may be unavailable on this media because the browser only allows fallback volume control. You can still lower volume.
+                Boosting, mono, and Normalize may be unavailable on DRM/CORS-restricted media because the browser only allows fallback volume control. You can still lower volume and mute.
             </p>
+            <p id="volume-boost-warning" class="volume-limit-note hidden" role="note">
+                Large positive volume boosts can distort loud audio; the compressor is not a guaranteed true-peak limiter.
+            </p>
+
+            <div class="normalizer-panel">
+                <div class="normalizer-header">
+                    <label class="switch-container normalizer-switch" for="normalizer-checkbox" title="Automatically even out loud and quiet audio">
+                        <div class="switch">
+                            <input type="checkbox" id="normalizer-checkbox">
+                            <span class="slider"></span>
+                        </div>
+                        <span class="label-text">Normalize</span>
+                    </label>
+                </div>
+                <p id="normalizer-note" class="normalizer-note hidden" role="status">
+                    Normalize requires a supported WebAudio route and is unavailable on this media.
+                </p>
+                <div id="normalizer-details" class="normalizer-details" hidden>
+                    <div class="normalizer-detail-header">
+                        <span id="normalizer-gain" class="normalizer-gain" aria-live="polite">Gain +0.0 dB</span>
+                    </div>
+                    <div class="peak-meter-row">
+                        <div class="peak-meter" role="meter" aria-label="Output peak level" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="-60">
+                            <div id="peak-meter-fill" class="peak-meter-fill"></div>
+                            <div class="peak-meter-ceiling" title="−1 dBFS reference mark, not a hard ceiling"></div>
+                        </div>
+                        <span id="peak-meter-text" class="peak-meter-text">−∞ dBFS</span>
+                    </div>
+                    <p id="peak-safety-warning" class="normalizer-note hidden" role="note">
+                        Output sample peaks are near digital full scale. Inter-sample peaks may be higher; lower manual boost if you hear distortion.
+                    </p>
+                </div>
+            </div>
         </div>
 
         <div class="bot-controls">
-            <!-- Consolidated Toolbar -->
+            <!-- Consolidated 5-button Toolbar -->
             <div class="control-bar">
                 <button id="mono-toggle" class="icon-btn" title="Toggle Mono">
                     <!-- Icon: Activity / Waveform -->

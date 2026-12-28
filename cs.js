@@ -5,63 +5,136 @@ const {
     getGainValue,
     storageGet,
     storageSet,
+    runtimeSendMessage,
     domainMatchesSaved,
+    isUrlRememberedByEntry,
     isUrlBlockedByEntries,
     purgeLegacyDefaultBlocklist,
     getSiteSettingsKey,
     BRIDGE_VERSION,
+    DEFAULT_NORMALIZER_CONFIG,
+    normalizeNormalizerConfig,
     BOOST_LIMIT_NOTE
 } = globalThis.VolumeControlShared;
 const sharedExtractRootDomain = globalThis.VolumeControlShared.extractRootDomain;
 const PAGE_BRIDGE_SOURCE = "volume-control-extension";
 const PAGE_BRIDGE_TARGET = "volume-control-page-audio";
-const PAGE_AUDIO_MANAGED_ATTR = "vcPageAudioManaged";
-const PAGE_BRIDGE_RESYNC_MS = 5000;
+// Fixed dataset key for the cross-world "this media element is hook-managed"
+// signal shared between cs.js and page-audio-hook.js.
+const PAGE_AUDIO_MANAGED_ATTR = "vcManaged";
+// Per-document capability token. MAIN-world bridge messages must carry this
+// unpredictable token; ordinary page scripts no longer get to spoof setState,
+// heartbeat, navigation, or restriction messages just by knowing our strings.
+const PAGE_BRIDGE_TOKEN = (() => {
+    try {
+        const bytes = new Uint32Array(4);
+        crypto.getRandomValues(bytes);
+        return Array.from(bytes, value => value.toString(16).padStart(8, "0")).join("");
+    } catch (e) {
+        return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2) + "-" + Math.random().toString(36).slice(2);
+    }
+})();
 const PAGE_BRIDGE_HEARTBEAT_MS = 3000;
 const BOOST_LIMIT_NOTES = {
     "cross-origin": "Limited by cross-origin media. Browser security only allows fallback volume control here, so you can lower volume but boosting and mono may be unavailable.",
     "restricted": "Limited by DRM-protected or otherwise restricted media. Browser security only allows fallback volume control here, so you can lower volume but boosting and mono may be unavailable.",
-    "route-failed": "Limited because the page blocked or already owns the audio route. Fallback volume control can still lower volume, but boosting and mono may be unavailable.",
+    "route-failed": "WebAudio routing failed or is unavailable. Native media may allow attenuation, but boosting and mono are unavailable; an already-captured element with a closed audio context may stay silent until reload.",
+    "native-route": "Force native fallback is selected. Native HTML media volume can attenuate or mute, but boosting, mono, and Normalize require WebAudio.",
     "fallback": BOOST_LIMIT_NOTE
 };
-let pageBridgeResyncInterval = null;
+let controlProfileReady = false;
+let profileControlUrl = "";
+
+let startGeneration = 0;
 
 const tc = {
   settings: {
     logLevel: 4,
-    debugMode: false
+    debugMode: false,
+    forceDrmCapture: false,
+    forceCorsCapture: false,
+    debugRouteMode: "auto",
+    normalizerConfig: normalizeNormalizerConfig(DEFAULT_NORMALIZER_CONFIG)
   },
   vars: {
     dB: 0,
+    // Preserve the requested gain separately when this source is temporarily
+    // limited to native audio (DRM/CORS/route failure).
+    requestedDb: 0,
     mono: false,
     muted: false,
+    normalizerEnabled: false,
+    normalizerPeakDb: -Infinity,
+    normalizerGainDb: 0,
+    musicLevelState: null,
+    isolatedOutputUsesLimiter: null,
+    isolatedOutputRouteKind: null,
+    truePeakStatus: 'idle',
+    truePeakNode: undefined,
+    truePeakLoadPromise: null,
     audioCtx: undefined,
     gainNode: undefined,
+    inputAnalyserNode: undefined,
+    inputAnalyserBuffer: undefined,
+    limiterNode: undefined,
+    analyserNode: undefined,
+    analyserBuffer: undefined,
+    normalizerTimer: null,
     isBlocked: false,
     pendingInit: false,
+    pageHookReady: false,
     // Media elements successfully hooked into our AudioContext (source.connect'd).
     mediaElements: new Set(),
     // All known media elements on the page (hooked, fallback, or page-managed).
     // Populated by registerMediaElement and init. Used by applyState to avoid
     // querySelectorAll on every state change.
-    knownMediaElements: new Set()
+    knownMediaElements: new Set(),
+    audioSuspendPromise: null,
+
   }
 };
 
 const logTypes = ["ERROR", "WARNING", "INFO", "DEBUG"];
 function log(msg, level = 4) {
-  if (tc.settings.logLevel >= level) console.log(`[VolumeControl] ${logTypes[level-2]}: ${msg}`);
+  if (tc.settings.logLevel < level) return;
+  const index = Math.max(0, Math.min(logTypes.length - 1, Number(level) - 2));
+  console.log(`[VolumeControl] ${logTypes[index]}: ${msg}`);
 }
 
 if (browserAPI) {
     browserAPI.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+        if (!msg) return;
+        if (msg.command === "frameBoostLimitReport") {
+            if (!isTopFrame() || tc.vars.isBlocked) return;
+            const frameId = Number(msg.frameId);
+            if (!Number.isInteger(frameId) || frameId <= 0) return;
+            const reason = reasonSeverity(msg.reason) > 0 ? msg.reason : "";
+            const previous = frameLimitReports.get(frameId);
+            if (!reason) {
+                if (frameLimitReports.delete(frameId)) invalidateBoostLimitCache();
+                sendResponse({});
+                return;
+            }
+            frameLimitReports.set(frameId, { reason, ts: Date.now() });
+            ensureFrameReportPurge();
+            if (!previous || previous.reason !== reason) invalidateBoostLimitCache();
+            sendResponse({});
+            return;
+        }
+        if (msg.command === "profileUrlChanged") {
+            if (typeof msg.url === "string" && msg.url) profileControlUrl = msg.url;
+            start();
+            sendResponse({});
+            return;
+        }
         if (tc.vars.isBlocked) return;
         switch (msg.command) {
             case "checkExclusion":
                 sendResponse({ status: "active" });
                 break;
             case "setVolume":
-                tc.vars.dB = normalizeDbForCurrentMedia(msg.dB);
+                tc.vars.requestedDb = normalizeDb(msg.dB);
+                tc.vars.dB = normalizeDbForCurrentMedia(tc.vars.requestedDb);
                 applyState();
                 sendResponse({ response: getAudioControlState() });
                 break;
@@ -75,6 +148,30 @@ if (browserAPI) {
                 tc.vars.mono = msg.mono;
                 applyState();
                 sendResponse({});
+                break;
+            case "setNormalizer":
+                if (tc.vars.normalizerEnabled !== Boolean(msg.enabled)) {
+                    // A previous song may have accumulated +12 dB auto gain.
+                    // Never replay it immediately when normalization resumes.
+                    tc.vars.normalizerGainDb = 0;
+                    tc.vars.musicLevelState = null;
+                    tc.vars.normalizerPeakDb = -Infinity;
+                }
+                tc.vars.normalizerEnabled = Boolean(msg.enabled);
+                lastSyncedPageAudioState = null;
+                applyState();
+                sendResponse({ response: getAudioControlState() });
+                break;
+            case "getMeterState":
+                sendResponse({
+                    response: {
+                        normalizerEnabled: Boolean(tc.vars.normalizerEnabled),
+                        normalizerAvailable: getNormalizerAvailability().available,
+                        normalizerUnavailableReason: getNormalizerAvailability().reason,
+                        peakDb: Number.isFinite(tc.vars.normalizerPeakDb) ? tc.vars.normalizerPeakDb : -Infinity,
+                        normalizerGainDb: Number.isFinite(tc.vars.normalizerGainDb) ? tc.vars.normalizerGainDb : 0
+                    }
+                });
                 break;
             case "getMono":
                 sendResponse({ response: tc.vars.mono });
@@ -91,6 +188,8 @@ if (browserAPI) {
                         response: {
                             volume: Math.min(normalizeDb(tc.vars.dB), limit.maxDb),
                             mono: tc.vars.mono,
+                            monoAvailable: getMonoAvailability(limit).available,
+                            monoUnavailableReason: getMonoAvailability(limit).reason,
                             muted: Boolean(tc.vars.muted),
                             boostLimited: limit.boostLimited,
                             maxDb: limit.maxDb,
@@ -109,7 +208,10 @@ if (browserAPI) {
 }
 
 function needsAudioRoute() {
-    return !tc.vars.isBlocked && (tc.vars.muted || tc.vars.mono || getGainValue(tc.vars.dB) > 1);
+    if (tc.vars.isBlocked) return false;
+    if (tc.settings.debugRouteMode === "native") return false;
+    if (tc.settings.debugRouteMode === "webaudio") return true;
+    return tc.vars.muted || tc.vars.mono || tc.vars.normalizerEnabled || getGainValue(tc.vars.dB) > 1;
 }
 
 function getMediaSourceUrl(element) {
@@ -125,29 +227,18 @@ function getMediaSourceUrl(element) {
 }
 
 function isLikelyCrossOriginMedia(element) {
+    if (tc.settings.forceCorsCapture) return false;
     const src = getMediaSourceUrl(element);
     if (!src || element.crossOrigin) return false;
 
     try {
         const url = new URL(src, document.baseURI);
-        return url.protocol.indexOf("http") === 0 && url.origin !== window.location.origin;
+        const pageOrigin = (typeof globalThis.origin === "string" && globalThis.origin) || window.location.origin;
+        if (!pageOrigin || pageOrigin === "null") return false;
+        return url.protocol.indexOf("http") === 0 && url.origin !== pageOrigin;
     } catch (e) {
         return false;
     }
-}
-
-function isLikelyRestrictedMedia(element) {
-    if (!element) return false;
-
-    try {
-        if (element.dataset && element.dataset.vcRestrictedMedia === "true") return true;
-        if (element.mediaKeys) return true;
-        if (element.webkitKeys) return true;
-    } catch (e) {
-        return false;
-    }
-
-    return false;
 }
 
 function pageUsesEme() {
@@ -190,11 +281,24 @@ const EME_AUDIO_SILENCED_WHEN_ROUTED = !isGeckoRuntime();
 function elementDrmEvidence(element) {
     if (!element) return false;
     try {
-        if (element.dataset && element.dataset.vcRestrictedMedia === "true") return true;
-        if (element.mediaKeys) return true;
-        if (element.webkitKeys) return true;
+        // An encrypted event on the previous track must not permanently mark
+        // a reused <video> as DRM. Only clear evidence when a *different,
+        // nonempty* source is established and no MediaKeys remain attached.
+        const keys = element.mediaKeys || element.webkitKeys;
+        if (element.dataset && element.dataset.vcRestrictedMedia === "true") {
+            const previous = element.dataset.vcRestrictedMediaSource;
+            const current = getMediaSourceUrl(element);
+            if (previous && current && previous !== current && !keys) {
+                delete element.dataset.vcRestrictedMedia;
+                delete element.dataset.vcRestrictedMediaSource;
+            } else {
+                return true;
+            }
+        }
+        if (keys) return true;
     } catch (e) {
-        return false;
+        // An unreadable MediaKeys getter must not authorize unsafe capture.
+        return true;
     }
     return false;
 }
@@ -213,14 +317,6 @@ function elementEmeKeysAttached(element) {
         return false;
     }
     return false;
-}
-
-function pageCreatedMediaKeys() {
-    try {
-        return Boolean(document.documentElement && document.documentElement.dataset.vcPageEmeActive === "true");
-    } catch (e) {
-        return false;
-    }
 }
 
 // Pending EME suspect: the page was granted EME access (probe) and the
@@ -300,14 +396,14 @@ function emePendingCleared(element) {
 // not produce a restriction note (issue #70). On Gecko, DRM is fully
 // boostable (bug 1331763), so the verdict never restricts.
 function isProbablyProtectedMedia(element) {
-    if (!element || !EME_AUDIO_SILENCED_WHEN_ROUTED) return false;
+    if (!element || tc.settings.forceDrmCapture || !EME_AUDIO_SILENCED_WHEN_ROUTED) return false;
     return elementDrmEvidence(element);
 }
 
 // ROUTING gate: decides whether this element must NOT be routed through
 // WebAudio right now. Mirrors the hook's isLikelyDrmMedia.
 function shouldRefuseMediaRouting(element) {
-    if (!element) return false;
+    if (!element || tc.settings.forceDrmCapture) return false;
     if (EME_AUDIO_SILENCED_WHEN_ROUTED) {
         if (elementDrmEvidence(element)) return true;
         if (!isPendingEmeSuspect(element)) return false;
@@ -349,7 +445,7 @@ function getHookPageRestriction() {
 // outranks everything: routing such media is a one-way trip to silence.
 function reasonSeverity(reason) {
     if (reason === "restricted") return 3;
-    if (reason === "cross-origin" || reason === "route-failed") return 2;
+    if (reason === "cross-origin" || reason === "route-failed" || reason === "native-route") return 2;
     return reason ? 1 : 0;
 }
 
@@ -362,6 +458,18 @@ function makeBoostLimitedResult(reason) {
     };
 }
 
+// Final verdict-layer debug bypass. Routing guards already honor these
+// settings, but restriction information can also arrive from stale fallback
+// flags, the MAIN-world aggregate, or child-frame reports. Filter every
+// source through one helper so the popup/slider cannot remain clamped after
+// the matching dangerous debug override has been enabled.
+function isBoostLimitReasonBypassed(reason) {
+    if (!reason) return false;
+    if (reason === "restricted" && tc.settings.forceDrmCapture) return true;
+    if (reason === "cross-origin" && tc.settings.forceCorsCapture) return true;
+    return false;
+}
+
 function getBoostLimitReason(element) {
     if (!element) return "";
 
@@ -371,15 +479,32 @@ function getBoostLimitReason(element) {
     // than admitting boost is unavailable. Check protection FIRST.
     if (isProbablyProtectedMedia(element)) return "restricted";
 
-    if (element.dataset.vcHooked === "true") return "";
-
+    const fallbackReason = element.dataset.vcFallbackReason;
     const crossOrigin = isLikelyCrossOriginMedia(element);
+
+    if (element.dataset.vcHooked === "true") {
+        // A successful MediaElementSource capture is irreversible. If its
+        // AudioContext closes or reconnection fails, the element is STILL
+        // marked hooked, but no longer has a functional output route.
+        // Honor that failure before claiming unrestricted +32 dB support.
+        if (fallbackReason === "route-failed" ||
+            !tc.vars.audioCtx || tc.vars.audioCtx.state === "closed") {
+            return "route-failed";
+        }
+        // A reused element can switch from clear same-origin media to
+        // cross-origin or restricted media after capture. Its existing
+        // MediaElementSource then outputs silence on engines that enforce
+        // CORS/EME, so do not advertise unrestricted boost for it either.
+        if (fallbackReason && !isBoostLimitReasonBypassed(fallbackReason)) return fallbackReason;
+        if (crossOrigin && !isBoostLimitReasonBypassed("cross-origin")) return "cross-origin";
+        return "";
+    }
+
     if (isPageAudioManaged(element)) return crossOrigin ? "cross-origin" : "";
 
-    const fallbackReason = element.dataset.vcFallbackReason;
-    if (fallbackReason) return fallbackReason;
+    if (fallbackReason && !isBoostLimitReasonBypassed(fallbackReason)) return fallbackReason;
 
-    if (crossOrigin) return "cross-origin";
+    if (crossOrigin && !isBoostLimitReasonBypassed("cross-origin")) return "cross-origin";
 
     return "";
 }
@@ -389,10 +514,41 @@ function getBoostLimitReason(element) {
 // and by a TTL to catch async state changes (e.g., mediaKeys being set).
 let boostLimitCache = null;
 let boostLimitCacheTime = 0;
+let boostReconcileScheduled = false;
+let boostLimitObserver = null;
+let knownMediaSweepInterval = null;
 const BOOST_LIMIT_CACHE_TTL_MS = 1000;
+const KNOWN_MEDIA_SWEEP_MS = 30000;
 
 function invalidateBoostLimitCache() {
     boostLimitCache = null;
+    scheduleFrameBoostLimitReport();
+    // Merely invalidating the verdict left applied dB at its previously
+    // clamped value until the popup was reopened or another control changed.
+    // Reconcile once per event batch when media/DRM/CORS conditions change.
+    if (controlProfileReady && !tc.vars.isBlocked && !boostReconcileScheduled) {
+        boostReconcileScheduled = true;
+        queueMicrotask(() => {
+            boostReconcileScheduled = false;
+            if (!controlProfileReady || tc.vars.isBlocked) return;
+            const next = normalizeDbForCurrentMedia(tc.vars.requestedDb);
+            // Availability can change even while manual dB is already 0.
+            // Stop/restart the isolated sampling timer and release any stale
+            // automatic boost without waiting for a popup or slider event.
+            const unavailable = tc.vars.normalizerEnabled &&
+                !getNormalizerAvailability().available;
+            if (unavailable && tc.vars.normalizerGainDb !== 0) {
+                tc.vars.normalizerGainDb = 0;
+                tc.vars.musicLevelState = null;
+                tc.vars.normalizerPeakDb = -Infinity;
+                applyState();
+            } else if (next !== tc.vars.dB) {
+                applyState();
+            } else if (tc.vars.normalizerEnabled && tc.vars.gainNode) {
+                ensureIsolatedNormalizerTimer();
+            }
+        });
+    }
 }
 
 function getBoostLimitInfo() {
@@ -412,7 +568,7 @@ function getBoostLimitInfo() {
         // If nothing is playing, don't restrict — the user might be about to
         // play something, and we don't want to lock the slider based on stale state.
         for (const el of document.querySelectorAll('audio, video')) {
-            if (!isMediaPlaying(el) && !el.src && !el.currentSrc) continue;
+            if (!isMediaPlaying(el)) continue;
             const reason = getBoostLimitReason(el);
             if (reason) {
                 result = makeBoostLimitedResult(reason);
@@ -429,8 +585,11 @@ function getBoostLimitInfo() {
     // native volume (their cross-origin audio cannot be routed through
     // WebAudio) while the popup advertises a full +32 dB range.
     const hookRestriction = getHookPageRestriction();
-    if (reasonSeverity(hookRestriction) > reasonSeverity(result.reason)) {
-        result = makeBoostLimitedResult(hookRestriction);
+    const effectiveHookRestriction = isBoostLimitReasonBypassed(hookRestriction)
+        ? ""
+        : hookRestriction;
+    if (reasonSeverity(effectiveHookRestriction) > reasonSeverity(result.reason)) {
+        result = makeBoostLimitedResult(effectiveHookRestriction);
     }
 
     // Merge verdicts reported by embedded iframes. Their media elements live
@@ -438,8 +597,20 @@ function getBoostLimitInfo() {
     // see them, and they report their verdict here (the top frame) so the
     // popup — which queries only the top frame — aggregates the whole tab.
     const frameLimit = getAggregatedFrameLimit();
-    if (frameLimit && reasonSeverity(frameLimit.reason) > reasonSeverity(result.reason)) {
-        result = makeBoostLimitedResult(frameLimit.reason);
+    const rawFrameReason = frameLimit ? frameLimit.reason : "";
+    const effectiveFrameReason = isBoostLimitReasonBypassed(rawFrameReason)
+        ? ""
+        : rawFrameReason;
+    if (effectiveFrameReason && reasonSeverity(effectiveFrameReason) > reasonSeverity(result.reason)) {
+        result = makeBoostLimitedResult(effectiveFrameReason);
+    }
+
+    // Force native is a route policy, not a decoded-audio capability. Clamp
+    // before playback too, otherwise the popup can advertise +32 dB while
+    // native HTMLMediaElement.volume is physically limited to 1. Preserve a
+    // more informative DRM/CORS/failed-route restriction if one is present.
+    if (tc.settings.debugRouteMode === "native" && !result.boostLimited) {
+        result = makeBoostLimitedResult("native-route");
     }
 
     boostLimitCache = result;
@@ -448,17 +619,15 @@ function getBoostLimitInfo() {
 }
 
 // ----- Cross-frame boost-limit aggregation --------------------------------
-// Popup/background state queries are answered by the TOP frame only (since
-// v6.9: an unframed tabs.sendMessage resolves with whichever frame responds
-// first, which made the DRM/boost-limit note flicker on udio.com). But DRM or
-// cross-origin media often plays inside an embedded iframe (widget players,
-// embedded players) whose document the top frame cannot scan. Each frame's
-// content script therefore posts its verdict up to the top frame, and the top
-// frame merges the most restrictive live report into its own verdict. Reports
-// expire, so frames that go away relax the verdict deterministically — no
-// response races, no flicker.
-const FRAME_REPORT_TTL_MS = 2500;
-const frameLimitReports = new Map(); // source window -> { reason, ts }
+// Child frames report through extension messaging instead of page
+// window.postMessage. Page scripts therefore cannot forge a DRM/CORS report
+// and clamp the whole tab. Reports expire so removed frames relax naturally.
+const FRAME_REPORT_TTL_MS = 15000;
+const FRAME_REPORT_REFRESH_MS = 5000;
+const frameLimitReports = new Map(); // frameId -> { reason, ts }
+let frameReportInterval = null;
+let frameReportPurgeInterval = null;
+let frameReportScheduled = false;
 
 function isTopFrame() {
     try {
@@ -472,93 +641,148 @@ function getAggregatedFrameLimit() {
     if (!isTopFrame() || frameLimitReports.size === 0) return null;
     const now = Date.now();
     let best = null;
-    for (const [source, entry] of Array.from(frameLimitReports)) {
-        if (!source || now - entry.ts > FRAME_REPORT_TTL_MS) {
-            frameLimitReports.delete(source);
+    let expired = false;
+    for (const [frameId, entry] of Array.from(frameLimitReports)) {
+        if (!Number.isInteger(frameId) || now - entry.ts > FRAME_REPORT_TTL_MS) {
+            frameLimitReports.delete(frameId);
+            expired = true;
             continue;
         }
-        if (!best || reasonSeverity(entry.reason) > reasonSeverity(best.reason)) {
-            best = entry;
-        }
+        if (!best || reasonSeverity(entry.reason) > reasonSeverity(best.reason)) best = entry;
     }
+    if (frameLimitReports.size === 0 && frameReportPurgeInterval !== null) {
+        clearInterval(frameReportPurgeInterval);
+        frameReportPurgeInterval = null;
+    }
+    // A removed iframe can disappear without sending an unrestricted report.
+    // Expiring its stale restriction must also recheck requested volume and
+    // Normalize availability; dropping it from the Map alone left applied
+    // audio capped until the popup was reopened or another event occurred.
+    if (expired) invalidateBoostLimitCache();
     return best;
 }
 
-function handleFrameLimitReport(event) {
-    // Only the top frame aggregates. Reports come from child windows; a page
-    // script posting to its own window (source === window) is not a frame
-    // report and must not influence the verdict.
-    if (!isTopFrame() || !event.source || event.source === window) return;
-    const data = event.data;
-    if (!data || data.vcFrameBoostLimitVersion !== 1) return;
-    const report = data.vcFrameBoostLimit;
-    if (!report || typeof report.reason !== "string") return;
-
-    const reason = reasonSeverity(report.reason) > 0 ? report.reason : "";
-    const previous = frameLimitReports.get(event.source);
-    frameLimitReports.set(event.source, { reason, ts: Date.now() });
-    if (!previous || previous.reason !== reason) {
-        invalidateBoostLimitCache();
-    }
+function ensureFrameReportPurge() {
+    if (!isTopFrame() || frameReportPurgeInterval !== null || frameLimitReports.size === 0) return;
+    frameReportPurgeInterval = setInterval(() => getAggregatedFrameLimit(), FRAME_REPORT_REFRESH_MS);
 }
 
-window.addEventListener("message", handleFrameLimitReport);
+function ensureFrameReportRefresh() {
+    if (isTopFrame() || frameReportInterval !== null) return;
+    frameReportInterval = setInterval(() => reportFrameBoostLimit(true), FRAME_REPORT_REFRESH_MS);
+}
 
-// Non-top frames report their verdict to the top frame. Reports post
-// immediately when the verdict CHANGES and otherwise refresh the top frame's
-// TTL entry at half its lifetime (2.5s TTL / 2s heartbeat) — posting
-// unconditionally every second only burned CPU/postMessage volume on
-// iframe-heavy pages with stable verdicts.
 let lastPostedFrameReport = { reason: null, at: 0 };
-function reportFrameBoostLimit() {
-    if (isTopFrame()) return;
-    if (tc.vars.isBlocked) return;
-    try {
-        const limit = getBoostLimitInfo();
-        const now = Date.now();
-        if (limit.reason === lastPostedFrameReport.reason && now - lastPostedFrameReport.at < 2000) return;
-        lastPostedFrameReport = { reason: limit.reason, at: now };
-        window.top.postMessage({
-            vcFrameBoostLimitVersion: 1,
-            vcFrameBoostLimit: {
-                reason: limit.reason,
-                maxDb: limit.maxDb,
-                boostLimited: limit.boostLimited
-            }
-        }, "*");
-    } catch (e) {
-        // window.top can be inaccessible in exotic frame setups; nothing to do.
+function reportFrameBoostLimit(force = false) {
+    if (isTopFrame() || !controlProfileReady || tc.vars.isBlocked) return;
+
+    const limit = getBoostLimitInfo();
+    const reason = limit.reason || "";
+    const now = Date.now();
+
+    // An unrestricted child has nothing to contribute until it previously
+    // reported a restriction. Avoid waking the service worker every five
+    // seconds for the common case of harmless iframes.
+    if (!reason && lastPostedFrameReport.reason === null && !force) return;
+    if (!reason && lastPostedFrameReport.reason === "") return;
+    if (!force && reason === lastPostedFrameReport.reason &&
+        now - lastPostedFrameReport.at < FRAME_REPORT_REFRESH_MS) return;
+
+    lastPostedFrameReport = { reason, at: now };
+    runtimeSendMessage({
+        command: "frameBoostLimitReport",
+        reason
+    }).catch(() => {});
+
+    if (reason) {
+        ensureFrameReportRefresh();
+    } else if (frameReportInterval !== null) {
+        clearInterval(frameReportInterval);
+        frameReportInterval = null;
     }
 }
 
-if (!isTopFrame()) {
-    reportFrameBoostLimit();
-    setInterval(reportFrameBoostLimit, 1000);
-} else {
-    // Purge expired frame reports on a timer, not only when a verdict is
-    // requested. On a tab that is merely playing audio (no popup/hotkey
-    // activity) getAggregatedFrameLimit is never called; expired entries pin
-    // the REMOVED iframes' Window objects against GC for the tab's lifetime
-    // (ad-refresh loops churn iframes constantly).
-    setInterval(() => {
-        getAggregatedFrameLimit();
-    }, 2500);
+function scheduleFrameBoostLimitReport() {
+    if (isTopFrame() || !controlProfileReady || tc.vars.isBlocked || frameReportScheduled) return;
+    frameReportScheduled = true;
+    queueMicrotask(() => {
+        frameReportScheduled = false;
+        reportFrameBoostLimit();
+    });
+}
+
+function startFrameReporting() {
+    if (isTopFrame()) return;
+    // One initial report (including "unrestricted") clears a stale report for
+    // the same frameId after iframe navigation. Only real restrictions get a
+    // periodic refresh afterwards.
+    reportFrameBoostLimit(true);
+}
+
+function stopFrameReporting() {
+    if (frameReportInterval !== null) {
+        clearInterval(frameReportInterval);
+        frameReportInterval = null;
+    }
+    if (frameReportPurgeInterval !== null) {
+        clearInterval(frameReportPurgeInterval);
+        frameReportPurgeInterval = null;
+    }
+    lastPostedFrameReport = { reason: null, at: 0 };
+    frameReportScheduled = false;
+    if (isTopFrame()) frameLimitReports.clear();
+}
+
+// Sites sometimes detach a video while it continues producing audio. Even if
+// Volume Control made its native fallback temporarily silent, it must remain
+// tracked so a later unmute/dB change can restore it without reinsertion.
+function shouldRetainDetachedMediaElement(element) {
+    if (!element || !isMediaPlaying(element)) return false;
+    if (isAudibleMediaElement(element)) return true;
+    const dataset = element.dataset;
+    return Boolean(dataset && (dataset.vcFallback === 'true' || dataset.vcHooked === 'true'));
+}
+
+function sweepKnownMediaElements() {
+    for (const element of Array.from(tc.vars.knownMediaElements || [])) {
+        if (element && element.isConnected) continue;
+        if (shouldRetainDetachedMediaElement(element)) continue;
+        if (element && element.dataset && element.dataset.vcFallback === 'true') {
+            clearFallbackVolume(element);
+        }
+        tc.vars.knownMediaElements.delete(element);
+        if (tc.vars.mediaElements) tc.vars.mediaElements.delete(element);
+        resetEmePending(element);
+    }
+    suspendAudioContextIfIdle();
 }
 
 function setupBoostLimitObserver() {
     // Invalidate the boost limit cache when audio/video elements are added or
     // removed from the DOM, so the next call to getBoostLimitInfo recomputes.
-    if (typeof MutationObserver === 'undefined') return;
+    if (boostLimitObserver || typeof MutationObserver === 'undefined') return;
     const observer = new MutationObserver((mutations) => {
         for (const mutation of mutations) {
-            for (const node of mutation.addedNodes) {
+            if (mutation.type === 'attributes') {
+                const target = mutation.target;
+                // A reused <audio>/<video> can switch from clear to CDN/DRM
+                // content without DOM insertion. The MAIN hook also publishes
+                // restrictions on the root element's data attribute.
+                const media = target && (target.nodeName === 'AUDIO' || target.nodeName === 'VIDEO');
+                if (media || (target === document.documentElement &&
+                    mutation.attributeName === 'data-vc-page-media-restriction')) {
+                    invalidateBoostLimitCache();
+                    return;
+                }
+            }
+            for (const node of mutation.addedNodes || []) {
                 if (node.nodeName === 'AUDIO' || node.nodeName === 'VIDEO' ||
                     (node.querySelectorAll && node.querySelector('audio, video'))) {
                     invalidateBoostLimitCache();
                     return;
                 }
             }
-            for (const node of mutation.removedNodes) {
+            for (const node of mutation.removedNodes || []) {
                 if (node.nodeName === 'AUDIO' || node.nodeName === 'VIDEO' ||
                     (node.querySelectorAll && node.querySelector('audio, video'))) {
                     invalidateBoostLimitCache();
@@ -567,8 +791,18 @@ function setupBoostLimitObserver() {
             }
         }
     });
+    boostLimitObserver = observer;
+    if (!knownMediaSweepInterval) {
+        knownMediaSweepInterval = setInterval(sweepKnownMediaElements, KNOWN_MEDIA_SWEEP_MS);
+    }
     const startObserving = () => {
-        observer.observe(document.documentElement || document, { childList: true, subtree: true });
+        if (boostLimitObserver !== observer) return;
+        observer.observe(document.documentElement || document, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['src', 'crossorigin', 'data-vc-page-media-restriction']
+        });
     };
     if (document.documentElement) {
         startObserving();
@@ -577,19 +811,66 @@ function setupBoostLimitObserver() {
     }
 }
 
+function stopBoostLimitObserver() {
+    if (boostLimitObserver) {
+        boostLimitObserver.disconnect();
+        boostLimitObserver = null;
+    }
+    if (knownMediaSweepInterval) {
+        clearInterval(knownMediaSweepInterval);
+        knownMediaSweepInterval = null;
+    }
+    sweepKnownMediaElements();
+}
+
 function normalizeDbForCurrentMedia(value) {
     const normalized = normalizeDb(value);
     const limit = getBoostLimitInfo();
     return Math.min(normalized, limit.maxDb);
 }
 
+function getMonoAvailability(limit = getBoostLimitInfo()) {
+    if (tc.settings.debugRouteMode === "native") {
+        return { available: false, reason: "native-route" };
+    }
+    if (limit && limit.boostLimited) {
+        return { available: false, reason: limit.reason || "fallback" };
+    }
+    return { available: true, reason: "" };
+}
+
+function getNormalizerAvailability(limit = getBoostLimitInfo()) {
+    if (tc.settings.debugRouteMode === "native") {
+        return { available: false, reason: "native-route" };
+    }
+    if (limit && limit.boostLimited) {
+        return { available: false, reason: limit.reason || "fallback" };
+    }
+    return { available: true, reason: "" };
+}
+
 function getAudioControlState() {
-    enforceBoostLimit({ sync: true });
+    // A previously restricted track may become WebAudio-routable again.
+    // Apply the restored requested gain to both the page hook and isolated
+    // graph before reporting it to the popup.
+    if (enforceBoostLimit()) applyState();
     const limit = getBoostLimitInfo();
+    const monoAvailability = getMonoAvailability(limit);
+    const normalizerAvailability = getNormalizerAvailability(limit);
     return {
         volume: Math.min(normalizeDb(tc.vars.dB), limit.maxDb),
+        // Applied gain can be capped by DRM/CORS. Keep the intended dB
+        // distinct so Remember and hotkeys do not persist that temporary cap.
+        requestedVolume: normalizeDb(tc.vars.requestedDb),
         mono: tc.vars.mono,
+        monoAvailable: monoAvailability.available,
+        monoUnavailableReason: monoAvailability.reason,
         muted: Boolean(tc.vars.muted),
+        normalizerEnabled: Boolean(tc.vars.normalizerEnabled),
+        normalizerAvailable: normalizerAvailability.available,
+        normalizerUnavailableReason: normalizerAvailability.reason,
+        peakDb: Number.isFinite(tc.vars.normalizerPeakDb) ? tc.vars.normalizerPeakDb : -Infinity,
+        normalizerGainDb: Number.isFinite(tc.vars.normalizerGainDb) ? tc.vars.normalizerGainDb : 0,
         boostLimited: limit.boostLimited,
         maxDb: limit.maxDb,
         limitationReason: limit.reason,
@@ -598,7 +879,9 @@ function getAudioControlState() {
 }
 
 function enforceBoostLimit(options = {}) {
-    const clamped = normalizeDbForCurrentMedia(tc.vars.dB);
+    const requested = Number.isFinite(tc.vars.requestedDb)
+        ? tc.vars.requestedDb : tc.vars.dB;
+    const clamped = normalizeDbForCurrentMedia(requested);
     if (clamped === tc.vars.dB) return false;
 
     tc.vars.dB = clamped;
@@ -613,54 +896,51 @@ function applyFallbackVolume(element, reason = "") {
     try {
         const currentVolume = (typeof element.volume === 'number') ? element.volume : 1;
         if (element.dataset.vcFallback !== 'true') {
-            // First time applying fallback; capture original volume.
-            element.__vc_originalVolume = gain > 1 ? 1 : currentVolume;
+            // First fallback write must preserve the page's real native base.
+            // A requested positive boost cannot be represented with
+            // HTMLMediaElement.volume, so pretending the base was 1 caused a
+            // 20% player, for example, to jump toward 100% when routing failed.
+            element.__vc_originalVolume = currentVolume;
         } else {
             // Already in fallback mode. If the page changed element.volume out
             // from under us (e.g., the page's own volume slider), update
-            // __vc_originalVolume to reflect the page's intent. Without this,
-            // the captured original can become stale and cause a volume spike
-            // when the route is later established and volume is restored.
-            const origBase = element.__vc_originalVolume !== undefined
-                ? element.__vc_originalVolume
-                : (gain > 1 ? 1 : currentVolume);
-            const expectedScaled = Math.min(1, Math.max(0, origBase * Math.min(gain, 1)));
-            if (Math.abs(currentVolume - expectedScaled) > 0.05) {
-                // Page changed volume; treat current as the new "original".
-                element.__vc_originalVolume = gain > 1 ? 1 : currentVolume;
+            // __vc_originalVolume to reflect the page's intent.
+            // Compare against OUR previous native write, not an estimate using
+            // the CURRENT extension gain. Comparing with the new gain mistook
+            // dB changes for site slider changes; the old 0.05 dead zone also
+            // swallowed small movements of native player controls.
+            const lastApplied = element.__vc_lastAppliedVolume;
+            if (Number.isFinite(lastApplied) && Math.abs(currentVolume - lastApplied) > 0.000001) {
+                element.__vc_originalVolume = currentVolume;
             }
         }
         element.dataset.vcFallback = 'true';
     } catch (e) {}
+
+    const previousFallbackReason = element.dataset.vcFallbackReason || "";
     if (limitReason) element.dataset.vcFallbackReason = limitReason;
+    else delete element.dataset.vcFallbackReason;
+    if (previousFallbackReason !== (element.dataset.vcFallbackReason || "")) {
+        invalidateBoostLimitCache();
+    }
 
     try {
-        // Native mute: when the extension is muted, set element.muted = true
-        // so the browser can release the OS audio device handle (important for
-        // Bluetooth headphones that stay active while a media element plays).
-        // We still restore __vc_originalVolume below so unmuting is clean.
-        if (tc.vars.muted) {
-            if (element.dataset.vcNativeMuted !== 'true') {
-                element.muted = true;
-                element.dataset.vcNativeMuted = 'true';
-            }
-            if (tc.settings.debugMode) element.style.border = "2px dashed #ffa500";
-            return;
-        }
-        // Unmute ONLY a native mute WE applied. Blanket-unmuting any muted
-        // element overrode the SITE's own mute (muted autoplay ads, the site's
-        // mute button): our fallback loop has no isAudible gate, so with
-        // attenuation active a site-muted element was force-unmuted.
-        if (element.dataset.vcNativeMuted === 'true') {
-            element.muted = false;
-            delete element.dataset.vcNativeMuted;
-        }
-
+        // The isolated fallback cannot intercept the page's own muted setter.
+        // Writing element.muted here loses the distinction between a site mute
+        // and an extension mute: unmuting the extension could then unmute a
+        // site-muted ad or player. Apply extension mute as native volume=0,
+        // preserve the site-owned .muted flag, and restore its slider level
+        // from __vc_originalVolume when the extension is unmuted.
+        // This rare DRM/CORS fallback cannot release the OS audio handle by
+        // muting natively, but it must never change the page's mute intent.
         const baseVolume = element.__vc_originalVolume !== undefined
             ? element.__vc_originalVolume
             : (gain > 1 ? 1 : element.volume);
         const newVol = Math.min(1, Math.max(0, baseVolume * Math.min(gain, 1)));
+        // Save the value actually written so the next volumechange can tell a
+        // native player-slider gesture from our own fallback correction.
         element.volume = newVol;
+        element.__vc_lastAppliedVolume = newVol;
         if (tc.settings.debugMode) element.style.border = "2px dashed #ffa500";
     } catch (e) {
         log(`Fallback volume set failed: ${e && e.message}`, 2);
@@ -672,17 +952,28 @@ function clearFallbackVolume(element) {
 
     try {
         if (element.__vc_originalVolume !== undefined) {
-            element.volume = element.__vc_originalVolume;
+            const currentVolume = element.volume;
+            const lastApplied = element.__vc_lastAppliedVolume;
+            // A paused, muted, or disconnected player can change its native
+            // volume without our playback handler running. Do not overwrite
+            // that newer player choice with an old fallback snapshot when the
+            // user resets to 0 dB or disables the extension.
+            if (Number.isFinite(currentVolume) &&
+                (!Number.isFinite(lastApplied) ||
+                    Math.abs(currentVolume - lastApplied) > 0.000001)) {
+                element.__vc_originalVolume = currentVolume;
+            }
+            if (Math.abs(element.volume - element.__vc_originalVolume) > 0.000001) {
+                element.volume = element.__vc_originalVolume;
+            }
         }
-        // Clear any native mute WE applied while in fallback mode (only ours —
-        // never the site's own muted element; see applyFallbackVolume).
-        if (element.dataset.vcNativeMuted === 'true') {
-            element.muted = false;
-            delete element.dataset.vcNativeMuted;
-        }
+        // Extension muting uses volume=0, so there is no native mute flag to
+        // undo. Never set element.muted=false on teardown: it might now be a
+        // site-owned mute that the extension did not observe.
     } catch (e) {}
 
     delete element.__vc_originalVolume;
+    delete element.__vc_lastAppliedVolume;
     delete element.dataset.vcFallback;
     delete element.dataset.vcFallbackReason;
     delete element.dataset.vcNativeMuted;
@@ -693,6 +984,7 @@ function clearFallbackVolume(element) {
 // slider movements from triggering unnecessary applyStateToGraphs() /
 // applyStateToMediaElements() cycles on the page, which can cause audio dropouts.
 let lastSyncedPageAudioState = null;
+let pageHookActivated = false;
 
 function syncPageAudioHook() {
     const currentState = {
@@ -700,7 +992,12 @@ function syncPageAudioHook() {
         dB: tc.vars.isBlocked ? 0 : normalizeDb(tc.vars.dB),
         mono: !tc.vars.isBlocked && tc.vars.mono,
         muted: !tc.vars.isBlocked && Boolean(tc.vars.muted),
-        debugMode: tc.settings.debugMode
+        normalizerEnabled: !tc.vars.isBlocked && Boolean(tc.vars.normalizerEnabled),
+        normalizerConfig: tc.settings.normalizerConfig,
+        debugMode: tc.settings.debugMode,
+        forceDrmCapture: tc.settings.forceDrmCapture,
+        forceCorsCapture: tc.settings.forceCorsCapture,
+        debugRouteMode: tc.settings.debugRouteMode
     };
 
     // Skip if nothing changed since the last sync.
@@ -709,19 +1006,39 @@ function syncPageAudioHook() {
         lastSyncedPageAudioState.dB === currentState.dB &&
         lastSyncedPageAudioState.mono === currentState.mono &&
         lastSyncedPageAudioState.muted === currentState.muted &&
-        lastSyncedPageAudioState.debugMode === currentState.debugMode) {
+        lastSyncedPageAudioState.normalizerEnabled === currentState.normalizerEnabled &&
+        JSON.stringify(lastSyncedPageAudioState.normalizerConfig) === JSON.stringify(currentState.normalizerConfig) &&
+        lastSyncedPageAudioState.debugMode === currentState.debugMode &&
+        lastSyncedPageAudioState.forceDrmCapture === currentState.forceDrmCapture &&
+        lastSyncedPageAudioState.forceCorsCapture === currentState.forceCorsCapture &&
+        lastSyncedPageAudioState.debugRouteMode === currentState.debugRouteMode) {
         return;
     }
+    // The MAIN-world hook installs only a transparent AudioNode interceptor at
+    // document_start. Always send the resolved state, including "disabled", so
+    // an excluded page can immediately restore its native prototypes.
     lastSyncedPageAudioState = currentState;
 
     try {
         window.postMessage({
             source: PAGE_BRIDGE_SOURCE,
             target: PAGE_BRIDGE_TARGET,
+            token: PAGE_BRIDGE_TOKEN,
             command: "setState",
             version: BRIDGE_VERSION,
+            // Handshake: the hook answers with "hookReady" once, confirming
+            // that MAIN-world injection really succeeded (it may otherwise
+            // be silently swallowed by a site's CSP). The hook's
+            // hookReadyAnnounced flag keeps this a one-time announcement.
+            handshake: true,
             ...currentState
         }, "*");
+        // Use "*" instead of location.origin so about:blank, srcdoc, and
+        // sandboxed frames (where location.origin is "null" and throws
+        // SyntaxError) still receive settings. window.postMessage only targets
+        // this single window.
+        pageHookActivated = true;
+        if (!tc.vars.pageHookReady) schedulePageBridgeHandshakeRetry();
     } catch (e) {
         if (tc.settings.debugMode) log(`page audio sync failed: ${e.message}`, 3);
     }
@@ -735,6 +1052,7 @@ function sendPageAudioHeartbeat() {
         window.postMessage({
             source: PAGE_BRIDGE_SOURCE,
             target: PAGE_BRIDGE_TARGET,
+            token: PAGE_BRIDGE_TOKEN,
             command: "heartbeat",
             version: BRIDGE_VERSION
         }, "*");
@@ -743,16 +1061,195 @@ function sendPageAudioHeartbeat() {
     }
 }
 
+function disableIsolatedTruePeak(reason) {
+    const vars = tc.vars;
+    vars.truePeakStatus = 'failed';
+    const node = vars.truePeakNode;
+    vars.truePeakNode = undefined;
+    try { if (node) node.disconnect(); } catch (e) {}
+    if (tc.settings.debugMode) log(`experimental true-peak fallback: ${reason}`, 3);
+    if (vars.isolatedOutputRouteKind === 'worklet') {
+        // Recover an existing captured media route through the compressor;
+        // never create a second MediaElementAudioSourceNode.
+        vars.isolatedOutputRouteKind = null;
+        routeIsolatedOutput();
+        applyState();
+    }
+}
+
+function prepareIsolatedTruePeak() {
+    const vars = tc.vars;
+    const ctx = vars.audioCtx;
+    const config = normalizeNormalizerConfig(tc.settings.normalizerConfig);
+    if (!config.experimentalTruePeak || vars.isBlocked || !ctx || !vars.limiterNode ||
+        !(vars.normalizerEnabled || (!vars.muted && vars.dB > 0))) return;
+    if (vars.truePeakStatus === 'ready') {
+        try { vars.truePeakNode.port.postMessage({ type: 'set-ceiling', ceilingDb: config.ceilingDb }); }
+        catch (e) { disableIsolatedTruePeak(e && e.message); }
+        return;
+    }
+    if (vars.truePeakStatus === 'failed' || vars.truePeakStatus === 'loading') return;
+    if (!ctx.audioWorklet || typeof AudioWorkletNode !== 'function' ||
+        !browserAPI || !browserAPI.runtime || typeof browserAPI.runtime.getURL !== 'function') {
+        vars.truePeakStatus = 'failed';
+        return;
+    }
+    let moduleUrl;
+    try { moduleUrl = browserAPI.runtime.getURL('true-peak-worklet.js'); }
+    catch (e) { vars.truePeakStatus = 'failed'; return; }
+    vars.truePeakStatus = 'loading';
+    vars.truePeakLoadPromise = Promise.resolve().then(() => ctx.audioWorklet.addModule(moduleUrl))
+        .then(() => {
+            if (vars.audioCtx !== ctx || ctx.state === 'closed') return;
+            const node = new AudioWorkletNode(ctx, 'volume-control-true-peak', {
+                numberOfInputs: 1,
+                numberOfOutputs: 1,
+                outputChannelCount: [2],
+                channelCount: 2,
+                channelCountMode: 'explicit',
+                processorOptions: { channels: 2, ceilingDb: config.ceilingDb }
+            });
+            node.onprocessorerror = () => {
+                if (vars.truePeakNode === node && vars.audioCtx === ctx)
+                    disableIsolatedTruePeak('processorerror');
+            };
+            node.port.onmessage = event => {
+                if (vars.truePeakNode === node && vars.audioCtx === ctx &&
+                    event.data && event.data.type === 'limiter-error') {
+                    disableIsolatedTruePeak(event.data.message || 'DSP error');
+                }
+            };
+            vars.truePeakNode = node;
+            vars.truePeakStatus = 'ready';
+            applyState();
+        }).catch(e => {
+            if (vars.audioCtx === ctx) disableIsolatedTruePeak(e && e.message || 'module unavailable');
+        }).finally(() => {
+            if (vars.audioCtx === ctx) vars.truePeakLoadPromise = null;
+        });
+}
+
+function routeIsolatedOutput() {
+    const { audioCtx, gainNode, limiterNode, analyserNode, truePeakNode } = tc.vars;
+    if (!audioCtx || !gainNode || !limiterNode || !analyserNode) return;
+    const useLimiter = !tc.vars.isBlocked &&
+        (tc.vars.normalizerEnabled || (!tc.vars.muted && tc.vars.dB > 0));
+    // Configuration was normalized on storage load. Keep disabled-by-default
+    // behavior even if a test or legacy startup has not populated it yet.
+    const configured = tc.settings.normalizerConfig || {};
+    const truePeakReady = configured.experimentalTruePeak &&
+        tc.vars.truePeakStatus === 'ready' && Boolean(truePeakNode);
+    const routeKind = !useLimiter ? 'direct' : truePeakReady ? 'worklet' : 'compressor';
+    if (tc.vars.isolatedOutputUsesLimiter === useLimiter &&
+        tc.vars.isolatedOutputRouteKind === routeKind) return;
+
+    if (!useLimiter) {
+        // Clamp the boosted AudioParam BEFORE any direct connection.
+        try {
+            const param = gainNode.gain;
+            const now = audioCtx.currentTime;
+            const safeGain = tc.vars.isBlocked ? 1 :
+                (tc.vars.muted ? 0 : Math.max(0, Math.min(1, getGainValue(tc.vars.dB))));
+            param.cancelScheduledValues(now);
+            param.setValueAtTime(safeGain, now);
+        } catch (e) {
+            if (tc.settings.debugMode) log(`isolated direct route clamp failed: ${e && e.message}`, 3);
+            return;
+        }
+    }
+    // Preserve the captured MediaElementSource -> inputAnalyser -> gain.
+    // Only disconnect output edges; never re-create irreversible sources.
+    for (const node of [gainNode, limiterNode, truePeakNode, analyserNode]) {
+        try { if (node) node.disconnect(); } catch (e) {}
+    }
+    try {
+        if (useLimiter) {
+            const processor = routeKind === 'worklet' ? truePeakNode : limiterNode;
+            if (routeKind === 'worklet') {
+                processor.port.postMessage({ type: 'reset' });
+                processor.port.postMessage({ type: 'set-ceiling', ceilingDb: configured.ceilingDb });
+            } else {
+                configureIsolatedLimiter();
+            }
+            gainNode.connect(processor);
+            processor.connect(analyserNode);
+            analyserNode.connect(audioCtx.destination);
+        } else {
+            gainNode.connect(audioCtx.destination);
+        }
+        tc.vars.isolatedOutputUsesLimiter = useLimiter;
+        tc.vars.isolatedOutputRouteKind = routeKind;
+    } catch (e) {
+        // If the experimental node fails to connect, keep the existing
+        // compressor as the *first* fallback. Direct output comes last.
+        tc.vars.isolatedOutputUsesLimiter = null;
+        tc.vars.isolatedOutputRouteKind = null;
+        for (const node of [gainNode, limiterNode, truePeakNode, analyserNode]) {
+            try { if (node) node.disconnect(); } catch (_) {}
+        }
+        if (routeKind === 'worklet' && useLimiter) {
+            tc.vars.truePeakStatus = 'failed';
+            tc.vars.truePeakNode = undefined;
+            try {
+                configureIsolatedLimiter();
+                gainNode.connect(limiterNode);
+                limiterNode.connect(analyserNode);
+                analyserNode.connect(audioCtx.destination);
+                tc.vars.isolatedOutputUsesLimiter = true;
+                tc.vars.isolatedOutputRouteKind = 'compressor';
+                if (tc.settings.debugMode) log('True-peak route failed; compressor restored', 3);
+                return;
+            } catch (compressorError) {
+                for (const node of [gainNode, limiterNode, analyserNode]) {
+                    try { if (node) node.disconnect(); } catch (_) {}
+                }
+            }
+        }
+        tc.vars.normalizerGainDb = 0;
+        tc.vars.musicLevelState = null;
+        tc.vars.normalizerPeakDb = -Infinity;
+        try {
+            const param = gainNode.gain;
+            const now = audioCtx.currentTime;
+            param.cancelScheduledValues(now);
+            param.setValueAtTime(Math.max(0, Math.min(1, param.value)), now);
+            gainNode.connect(audioCtx.destination);
+            tc.vars.isolatedOutputUsesLimiter = false;
+            tc.vars.isolatedOutputRouteKind = 'direct';
+        } catch (fallbackError) {
+            if (tc.settings.debugMode) log(`isolated output fallback failed: ${fallbackError && fallbackError.message}`, 3);
+        }
+        if (tc.settings.debugMode) log(`isolated output route failed: ${e && e.message}`, 3);
+    }
+}
+
 function applyState() {
     enforceBoostLimit();
     syncPageAudioHook();
+    // A newly playing second captured source must not inherit auto boost
+    // even if this state sync precedes the next normalizer sample.
+    guardConcurrentIsolatedNormalizer();
 
     const audioCtx = tc.vars.audioCtx;
     const gainNode = tc.vars.gainNode;
     const isEnabled = !tc.vars.isBlocked;
-    const targetGain = isEnabled ? (tc.vars.muted ? 0 : getGainValue(tc.vars.dB)) : 1.0;
-
+    const autoGain = tc.vars.normalizerEnabled
+        ? Math.pow(10, (Number(tc.vars.normalizerGainDb) || 0) / 20)
+        : 1;
     if (gainNode && audioCtx) {
+        ensureIsolatedNormalizerTimer();
+        // The limiter may remain routed during manual boost while Normalize
+        // is off. Changes from Options must still update its parameters.
+        if (tc.vars.isolatedOutputUsesLimiter) configureIsolatedLimiter();
+        prepareIsolatedTruePeak();
+        routeIsolatedOutput();
+        // If the limiter failed and audio was restored directly, do not
+        // expose automatic gain or positive manual boost without protection.
+        const wantsLimiter = isEnabled &&
+            (tc.vars.normalizerEnabled || (!tc.vars.muted && tc.vars.dB > 0));
+        const unprotected = wantsLimiter && tc.vars.isolatedOutputUsesLimiter !== true;
+        const manualGain = unprotected ? Math.min(1, getGainValue(tc.vars.dB)) : getGainValue(tc.vars.dB);
+        const targetGain = isEnabled ? (tc.vars.muted ? 0 : manualGain * (unprotected ? 1 : autoGain)) : 1;
         const now = audioCtx.currentTime;
 
         if (audioCtx.state === 'running') {
@@ -784,39 +1281,49 @@ function applyState() {
     // scans on every state change. Clean up disconnected elements as we go.
     try {
         const routeNeeded = needsAudioRoute();
-        const gain = tc.vars.muted ? 0 : getGainValue(tc.vars.dB);
+        const gain = isEnabled ? (tc.vars.muted ? 0 : getGainValue(tc.vars.dB)) : 1;
         for (const el of Array.from(tc.vars.knownMediaElements || [])) {
             // Clean up elements that have been removed from the DOM -- but
             // keep tracking detached elements that are still playing. Sites
             // detach their <video> during player rebuilds while playback
             // continues; dropping those would freeze any fallback volume we
             // applied and stop later state changes from reaching them.
-            if (!el.isConnected) {
-                if (!(isMediaPlaying(el) && isAudibleMediaElement(el))) {
-                    tc.vars.knownMediaElements.delete(el);
-                }
+            if (!el.isConnected && !shouldRetainDetachedMediaElement(el)) {
+                // An idle detached fallback must be restored before dropping
+                // our last strong reference; otherwise it can resume later at
+                // the extension's old attenuation without being tracked.
+                if (el.dataset && el.dataset.vcFallback === 'true') clearFallbackVolume(el);
+                tc.vars.knownMediaElements.delete(el);
+                if (tc.vars.mediaElements) tc.vars.mediaElements.delete(el);
+                resetEmePending(el);
                 continue;
             }
+            // Still-playing detached elements take the SAME update path as
+            // connected elements. Retention without applying new dB/mute was
+            // leaving audible detached videos stuck at stale native volume.
             if (isPageAudioManaged(el)) {
                 if (el.dataset.vcFallback === 'true') clearFallbackVolume(el);
                 continue;
             }
 
             if (el.dataset.vcHooked === "true") {
+                if (routeNeeded && isMediaPlaying(el)) {
+                    if (!reconnectIsolatedCapturedSource(el)) scheduleIsolatedCapturedSourceRetry(el);
+                }
                 if (routeNeeded && isMediaPlaying(el) && tc.vars.audioCtx && tc.vars.audioCtx.state === 'suspended') {
-                    tc.vars.audioCtx.resume().then(applyState);
+                    resumeAudioContext();
                 }
                 continue;
             }
 
-            if (tc.vars.muted && !routeNeeded) {
+            if (isEnabled && tc.vars.muted && !routeNeeded) {
                 // Muted but no WebAudio route (e.g. fallback-only media):
                 // apply native element.muted so the OS can release audio.
                 applyFallbackVolume(el);
-            } else if (!routeNeeded && !tc.vars.isBlocked && gain < 1) {
+            } else if (isEnabled && !routeNeeded && gain < 1) {
                 applyFallbackVolume(el);
             } else if (el.dataset.vcFallback === 'true') {
-                if (gain === 1 && !tc.vars.mono && !tc.vars.muted) clearFallbackVolume(el);
+                if (!isEnabled || (gain === 1 && !tc.vars.mono && !tc.vars.muted)) clearFallbackVolume(el);
                 else applyFallbackVolume(el);
             }
 
@@ -835,14 +1342,336 @@ function applyState() {
     setTimeout(suspendAudioContextIfIdle, 250);
 }
 
+function configureIsolatedLimiter() {
+    const limiter = tc.vars.limiterNode;
+    if (!limiter) return;
+    const config = normalizeNormalizerConfig(tc.settings.normalizerConfig);
+    try {
+        // Avoid unnecessary compression of already-unboosted music.
+        // A fixed compressor route prevents clicks from frequent rewiring.
+        const transparentMusic = tc.vars.normalizerEnabled && config.mode === "music" &&
+            tc.vars.dB <= 0 && (!Number.isFinite(tc.vars.normalizerGainDb) ||
+                tc.vars.normalizerGainDb <= 0);
+        limiter.threshold.value = transparentMusic ? 0 : config.ceilingDb;
+        limiter.knee.value = 0;
+        limiter.ratio.value = 20;
+        limiter.attack.value = 0.003;
+        limiter.release.value = 0.12;
+    } catch (e) {
+        if (tc.settings.debugMode) log(`isolated limiter configure failed: ${e && e.message}`, 3);
+    }
+}
+
+function computeSafeNormalizerGainDb(previousDb, sourceRmsDb, sourcePeakDb, config) {
+    // Fifth argument: per-route history. Sixth/seventh: debug logging and route label.
+    const history = arguments[4];
+    const diagnosticsEnabled = arguments[5] === true;
+    const diagnosticRoute = typeof arguments[6] === "string" ? arguments[6] : "unknown";
+    const previous = Number.isFinite(previousDb) ? previousDb : 0;
+    function logDiagnostic(desiredGainDb, appliedGainDb, stage = "active") {
+        if (!diagnosticsEnabled || !history || typeof console === "undefined" ||
+            typeof console.debug !== "function") return;
+        const now = Date.now();
+        if (Number.isFinite(history.lastDiagnosticAt) && now - history.lastDiagnosticAt < 95) return;
+        history.lastDiagnosticAt = now;
+        const roundDb = value => Number.isFinite(value) ? Number(value.toFixed(2)) : value;
+        console.debug("[Volume Control][Normalizer]", {
+            route: diagnosticRoute,
+            mode: config.mode,
+            stage,
+            inputRmsDb: roundDb(sourceRmsDb),
+            inputPeakDb: roundDb(sourcePeakDb),
+            peakEnvelopeDb: roundDb(history.peakDb),
+            desiredGainDb: roundDb(desiredGainDb),
+            appliedGainDb: roundDb(appliedGainDb)
+        });
+    }
+    if (history && history.mode !== config.mode) {
+        history.mode = config.mode;
+        history.rmsDb = null;
+        history.peakDb = -Infinity;
+        history.peakHoldSamples = 0;
+        history.audibleSamples = 0;
+        history.silentSamples = 0;
+        history.lastDiagnosticAt = null;
+    }
+    // Digital silence is valid analyser data. Fail closed only on invalid measurements.
+    if (!Number.isFinite(sourceRmsDb) || Number.isNaN(sourcePeakDb) ||
+        sourcePeakDb === Infinity || (sourceRmsDb > -55 && !Number.isFinite(sourcePeakDb))) {
+        if (history) {
+            history.rmsDb = null;
+            history.peakDb = -Infinity;
+            history.peakHoldSamples = 0;
+            history.audibleSamples = 0;
+            history.silentSamples = 0;
+        }
+        logDiagnostic(0, 0, "invalid-input");
+        return 0;
+    }
+    if (sourceRmsDb <= -55) {
+        // Don't pump up a fade or gap. Preserve attenuation briefly, then clear boost history.
+        if (config.mode === "music" && history && history.audibleSamples > 0 &&
+            ++history.silentSamples < 30) {
+            logDiagnostic(previous, previous, "silence-hold");
+            return previous;
+        }
+        if (history) {
+            history.rmsDb = null;
+            history.peakDb = -Infinity;
+            history.peakHoldSamples = 0;
+            history.audibleSamples = 0;
+            history.silentSamples = 0;
+        }
+        const silentGain = config.mode === "music" ? Math.min(0, previous) : 0;
+        logDiagnostic(silentGain, silentGain, "silence");
+        return silentGain;
+    }
+
+    if (config.mode === "music" && history) {
+        history.silentSamples = 0;
+        history.audibleSamples = Math.min(1000, (history.audibleSamples || 0) + 1);
+        if (!Number.isFinite(history.rmsDb)) history.rmsDb = sourceRmsDb;
+
+        // Follow section changes promptly; gain smoothing below handles audible transitions.
+        // Loudness envelope: 350 ms attack for louder sections, 900 ms release for quieter ones.
+        const rmsTimeMs = sourceRmsDb > history.rmsDb ? 350 : 900;
+        history.rmsDb += (sourceRmsDb - history.rmsDb) *
+            (1 - Math.exp(-100 / rmsTimeMs));
+
+        // Hold transient peaks for four seconds, then release by 1.5 dB/s.
+        // This envelope limits positive boost only; it must never add attenuation.
+        if (!Number.isFinite(history.peakDb) || sourcePeakDb >= history.peakDb) {
+            history.peakDb = sourcePeakDb;
+            history.peakHoldSamples = 40;
+        } else if (history.peakHoldSamples > 0) {
+            history.peakHoldSamples--;
+        } else {
+            history.peakDb = Math.max(sourcePeakDb, history.peakDb - 0.15);
+        }
+        const safeBoostDb = Math.max(0, Math.min(
+            config.maxBoostDb, config.ceilingDb - 2 - history.peakDb));
+        const rmsTargetDb = config.targetDb - history.rmsDb;
+        // Apply peak headroom only when the loudness target asks for positive gain.
+        const desiredTargetDb = rmsTargetDb > 0
+            ? Math.min(rmsTargetDb, safeBoostDb)
+            : rmsTargetDb;
+        const desired = Math.max(-32, Math.min(
+            desiredTargetDb, history.audibleSamples < 25 ? 0 : Infinity));
+
+        // A fresh peak sheds unsafe positive boost immediately; it never demands attenuation.
+        const instantaneousBoostLimit = Math.max(0, config.ceilingDb - 2 - sourcePeakDb);
+        if (previous > 0 && instantaneousBoostLimit < previous) {
+            const applied = Math.max(-32, Math.min(desired, instantaneousBoostLimit));
+            logDiagnostic(desired, applied);
+            return applied;
+        }
+
+        // Recover prior attenuation smoothly, but keep actual positive boost deliberately gradual.
+        const timeMs = desired < previous ? 1600 : previous < 0 && desired > previous && history.audibleSamples >= 25 ? 900 : 6000;
+        const applied = previous + (desired - previous) * (1 - Math.exp(-100 / timeMs));
+        logDiagnostic(desired, applied);
+        return applied;
+    }
+
+    // Adaptive mode retains the original fast voice/video leveling behavior.
+    const rmsTarget = config.targetDb - sourceRmsDb;
+    const peakHeadroom = config.ceilingDb - 2 - sourcePeakDb;
+    const desired = Math.max(-32, Math.min(config.maxBoostDb, rmsTarget, peakHeadroom));
+    const applied = desired <= previous
+        ? desired
+        : previous + (desired - previous) * (1 - Math.exp(-100 / Math.max(100, config.responseMs)));
+    logDiagnostic(desired, applied);
+    return applied;
+}
+
+function activeIsolatedMediaCount(pendingElement = null) {
+    let count = 0;
+    for (const element of tc.vars.mediaElements || []) {
+        const captured = tc.vars.capturedMediaSources && tc.vars.capturedMediaSources.get(element);
+        if (!captured || (!captured.connected && element !== pendingElement) ||
+            !isMediaPlaying(element) || !isAudibleMediaElement(element)) continue;
+        if (++count >= 2) break;
+    }
+    return count;
+}
+
+function guardConcurrentIsolatedNormalizer(pendingElement = null) {
+    if (!tc.vars.normalizerEnabled || activeIsolatedMediaCount(pendingElement) < 2) return false;
+    const previous = Number(tc.vars.normalizerGainDb) || 0;
+    // Keep existing attenuation; removing it could expose a previously
+    // quieted track at full volume. No new gain history from a mixed signal.
+    tc.vars.normalizerGainDb = Math.min(0, previous);
+    tc.vars.musicLevelState = null;
+    if (previous > 0 && tc.vars.gainNode && tc.vars.audioCtx) {
+        try {
+            // Clamp synchronously at the second play event. Waiting for the
+            // 100ms sampler lets boosted audio leak for an audible fragment.
+            const manual = tc.vars.isBlocked ? 1 :
+                tc.vars.muted ? 0 : getGainValue(tc.vars.dB);
+            const safe = tc.vars.isolatedOutputUsesLimiter === true
+                ? manual : Math.min(1, manual);
+            const param = tc.vars.gainNode.gain;
+            const now = tc.vars.audioCtx.currentTime;
+            param.cancelScheduledValues(now);
+            param.setValueAtTime(Math.max(0, safe), now);
+            configureIsolatedLimiter();
+        } catch (e) {
+            if (tc.settings.debugMode) log(`concurrent media gain clamp failed: ${e && e.message}`, 2);
+            // Preserve the attempted zero-auto-gain control state; applyState()
+            // retries restoring the clamped output when the graph recovers.
+        }
+    }
+    return true;
+}
+
+
+function sampleIsolatedNormalizer() {
+    if (!tc.vars.normalizerEnabled) return;
+    const ctx = tc.vars.audioCtx;
+    const analyser = tc.vars.analyserNode;
+    const sourceAnalyser = tc.vars.inputAnalyserNode;
+    const gainNode = tc.vars.gainNode;
+    if (!ctx || !analyser || !sourceAnalyser || !gainNode || ctx.state !== "running") return;
+
+    if (!tc.vars.analyserBuffer || tc.vars.analyserBuffer.length !== analyser.fftSize) {
+        tc.vars.analyserBuffer = new Float32Array(analyser.fftSize);
+    }
+
+    try {
+        analyser.getFloatTimeDomainData(tc.vars.analyserBuffer);
+    } catch (e) {
+        return;
+    }
+
+    let peak = 0;
+    for (let i = 0; i < tc.vars.analyserBuffer.length; i++) {
+        const sample = tc.vars.analyserBuffer[i];
+        const abs = Math.abs(sample);
+        if (abs > peak) peak = abs;
+    }
+    tc.vars.normalizerPeakDb = peak > 0.000001 ? 20 * Math.log10(peak) : -Infinity;
+
+    // Read loudness before manual volume, automatic gain, and output limiting.
+    // The final output analyser remains dedicated to peak-meter feedback.
+    if (!tc.vars.inputAnalyserBuffer || tc.vars.inputAnalyserBuffer.length !== sourceAnalyser.fftSize) {
+        tc.vars.inputAnalyserBuffer = new Float32Array(sourceAnalyser.fftSize);
+    }
+    let sourceRmsDb = -120;
+    let sourcePeakDb = -Infinity;
+    let sourceReadValid = false;
+    try {
+        sourceAnalyser.getFloatTimeDomainData(tc.vars.inputAnalyserBuffer);
+        let sourceSum = 0;
+        let sourcePeak = 0;
+        for (let i = 0; i < tc.vars.inputAnalyserBuffer.length; i++) {
+            const sample = tc.vars.inputAnalyserBuffer[i];
+            if (!Number.isFinite(sample)) throw new Error("invalid source sample");
+            sourceSum += sample * sample;
+            sourcePeak = Math.max(sourcePeak, Math.abs(sample));
+        }
+        const sourceRms = Math.sqrt(sourceSum / Math.max(1, tc.vars.inputAnalyserBuffer.length));
+        sourceRmsDb = sourceRms > 0.000001 ? 20 * Math.log10(sourceRms) : -120;
+        sourcePeakDb = sourcePeak > 0.000001 ? 20 * Math.log10(sourcePeak) : -Infinity;
+        sourceReadValid = true;
+    } catch (e) {}
+
+    const config = normalizeNormalizerConfig(tc.settings.normalizerConfig);
+    // This fallback measures a mixed source. Never normalize two active
+    // captured elements as though they were one song.
+    const concurrent = guardConcurrentIsolatedNormalizer();
+    let gainDb = Number(tc.vars.normalizerGainDb) || 0;
+    const previousGainDb = gainDb;
+    if (concurrent) {
+        gainDb = Math.min(0, gainDb);
+    } else if (tc.vars.normalizerEnabled && !tc.vars.muted && !tc.vars.isBlocked &&
+        tc.vars.isolatedOutputUsesLimiter === true) {
+        gainDb = computeSafeNormalizerGainDb(gainDb, sourceReadValid ? sourceRmsDb : NaN,
+            sourceReadValid ? sourcePeakDb : NaN, config,
+            tc.vars.musicLevelState || (tc.vars.musicLevelState = {}), tc.settings.debugMode, "isolated-fallback");
+    } else {
+        gainDb = 0;
+    }
+    if (Math.abs(gainDb) < 0.01) gainDb = 0;
+    tc.vars.normalizerGainDb = gainDb;
+
+    configureIsolatedLimiter();
+    try {
+        const now = ctx.currentTime;
+        const manualGain = tc.vars.isBlocked || tc.vars.muted ? (tc.vars.isBlocked ? 1 : 0) : getGainValue(tc.vars.dB);
+        // A 100 ms meter update cannot reinstate boost on an unprotected
+        // direct fallback. Retry limiter routing on the next state change.
+        const protectedOutput = tc.vars.isolatedOutputUsesLimiter === true;
+        const target = protectedOutput
+            ? manualGain * (tc.vars.normalizerEnabled ? Math.pow(10, gainDb / 20) : 1)
+            : Math.min(1, manualGain);
+        gainNode.gain.cancelScheduledValues(now);
+        gainNode.gain.setTargetAtTime(target, now, gainDb < previousGainDb ? 0.008 : 0.035);
+    } catch (e) {}
+}
+
+function ensureIsolatedNormalizerTimer() {
+    // Even an empty 100ms interval keeps waking background tabs. Only sample
+    // when an actual isolated route needs automatic gain control.
+    const shouldRun = !tc.vars.isBlocked && tc.vars.normalizerEnabled &&
+        Boolean(tc.vars.gainNode && tc.vars.audioCtx &&
+            tc.vars.audioCtx.state === 'running') &&
+        getNormalizerAvailability().available;
+    if (!shouldRun) {
+        if (tc.vars.normalizerTimer !== null) clearInterval(tc.vars.normalizerTimer);
+        tc.vars.normalizerTimer = null;
+        return;
+    }
+    if (tc.vars.normalizerTimer === null) {
+        tc.vars.normalizerTimer = setInterval(sampleIsolatedNormalizer, 100);
+    }
+}
+
 function createGainNode() {
-    if (!tc.vars.audioCtx) return;
+    const ctx = tc.vars.audioCtx;
+    if (!ctx || ctx.state === 'closed') return false;
 
     if (!tc.vars.gainNode) {
-        tc.vars.gainNode = tc.vars.audioCtx.createGain();
-        tc.vars.gainNode.channelInterpretation = "speakers";
+        // Construct the whole processing chain locally. Publishing gainNode
+        // before all the other nodes exist can leave a permanently incomplete
+        // graph if createAnalyser(), createDynamicsCompressor(), or connect()
+        // throws. A later call used to see gainNode != null and skip rebuilding.
+        let gain = null;
+        let input = null;
+        let limiter = null;
+        let analyser = null;
+        try {
+            gain = ctx.createGain();
+            gain.channelInterpretation = "speakers";
+            input = ctx.createAnalyser();
+            // 8192 input samples span ~171ms at 48kHz, overlapping the
+            // successive 100ms samples to reduce peak-detection gaps.
+            input.fftSize = 8192;
+            input.smoothingTimeConstant = 0.35;
+            limiter = ctx.createDynamicsCompressor();
+            analyser = ctx.createAnalyser();
+            analyser.fftSize = 1024;
+            analyser.smoothingTimeConstant = 0.35;
+            input.connect(gain);
+        } catch (e) {
+            // No media element has been captured yet. Release partial graph
+            // nodes and permit a future play/state event to retry safely.
+            for (const node of [input, gain, limiter, analyser]) {
+                if (node) { try { node.disconnect(); } catch (_) {} }
+            }
+            if (tc.settings.debugMode) log(`isolated graph setup failed: ${e && e.message}`, 2);
+            return false;
+        }
+        tc.vars.gainNode = gain;
+        tc.vars.inputAnalyserNode = input;
+        tc.vars.limiterNode = limiter;
+        tc.vars.analyserNode = analyser;
+        tc.vars.isolatedOutputUsesLimiter = null;
+        tc.vars.isolatedOutputRouteKind = null;
+        // applyState() wires the output only once a complete graph exists.
+        ensureIsolatedNormalizerTimer();
     }
     applyState();
+    return true;
 }
 
 function isMediaPlaying(element) {
@@ -858,20 +1687,28 @@ function isAudibleMediaElement(element) {
 }
 
 let pageBridgeHeartbeatInterval = null;
+let pageBridgeHandshakeRetryTimer = null;
 
-function ensurePageBridgeResync() {
-    if (pageBridgeResyncInterval !== null) return;
-    // The resync interval exists to heal any drift between our cached
-    // "last synced" state and the page hook's actual state (e.g. the hook
-    // reset itself after a heartbeat timeout). The skip-cache in
-    // syncPageAudioHook would defeat that purpose if we always skipped, so
-    // every 6th tick (~30s) we force a full state send.
-    let resyncCount = 0;
-    pageBridgeResyncInterval = setInterval(() => {
-        resyncCount++;
-        if (resyncCount % 6 === 0) lastSyncedPageAudioState = null;
+function stopPageBridgeHandshakeRetry() {
+    if (pageBridgeHandshakeRetryTimer !== null) {
+        clearTimeout(pageBridgeHandshakeRetryTimer);
+        pageBridgeHandshakeRetryTimer = null;
+    }
+}
+
+function schedulePageBridgeHandshakeRetry() {
+    if (pageBridgeHandshakeRetryTimer !== null || tc.vars.pageHookReady || tc.vars.isBlocked) return;
+    pageBridgeHandshakeRetryTimer = setTimeout(() => {
+        pageBridgeHandshakeRetryTimer = null;
+        if (tc.vars.pageHookReady || tc.vars.isBlocked) return;
+        // A reloaded content script can race an orphaned MAIN-world hook that
+        // still holds the previous instance's bridge token and rejects our
+        // handshake until its heartbeat watchdog resets (~10s). Retry the
+        // handshake periodically so we reconnect as soon as that happens;
+        // ordinary state syncs stay deduped by lastSyncedPageAudioState.
+        lastSyncedPageAudioState = null;
         syncPageAudioHook();
-    }, PAGE_BRIDGE_RESYNC_MS);
+    }, PAGE_BRIDGE_HEARTBEAT_MS);
 }
 
 function ensurePageBridgeHeartbeat() {
@@ -880,6 +1717,29 @@ function ensurePageBridgeHeartbeat() {
     // we've gone away during the gap between script load and first sync.
     sendPageAudioHeartbeat();
     pageBridgeHeartbeatInterval = setInterval(sendPageAudioHeartbeat, PAGE_BRIDGE_HEARTBEAT_MS);
+}
+
+function stopPageBridgeTimers() {
+    if (pageBridgeHeartbeatInterval !== null) {
+        clearInterval(pageBridgeHeartbeatInterval);
+        pageBridgeHeartbeatInterval = null;
+    }
+    stopPageBridgeHandshakeRetry();
+}
+
+function resumeAudioContext() {
+    const context = tc.vars.audioCtx;
+    if (!context || typeof context.resume !== "function") return Promise.resolve();
+    const resumeNow = async () => {
+        try {
+            if (context.state === "suspended") await context.resume();
+            applyState();
+        } catch (e) {
+            if (tc.settings.debugMode) log(`audio context resume failed: ${e && e.message}`, 2);
+        }
+    };
+    const pending = tc.vars.audioSuspendPromise;
+    return pending ? pending.catch(() => {}).then(resumeNow) : resumeNow();
 }
 
 function suspendAudioContextIfIdle() {
@@ -926,16 +1786,29 @@ function suspendAudioContextIfIdle() {
     // alive lets already-hooked elements resume on the same context, and
     // lets new elements reuse the suspended context instead of creating a
     // wasteful new one.
-    try {
-        tc.vars.audioCtx.suspend();
-        if (tc.settings.debugMode) {
-            log(hasHooked
-                ? "audio context suspended (media paused) — device handle released"
-                : "audio context suspended (no hooked media) — device handle released", 4);
-        }
-    } catch (e) {
-        if (tc.settings.debugMode) log(`audio context suspend failed: ${e && e.message}`, 2);
-    }
+    if (tc.vars.audioSuspendPromise) return;
+    const context = tc.vars.audioCtx;
+    let promise;
+    promise = Promise.resolve()
+        .then(() => context.suspend())
+        .then(() => {
+            // A suspended context cannot provide new analyzer samples.
+            // Stop its 100ms sampling timer; resumeAudioContext() calls
+            // applyState(), which reinstates sampling once running again.
+            ensureIsolatedNormalizerTimer();
+            if (tc.settings.debugMode) {
+                log(hasHooked
+                    ? "audio context suspended (media paused) — device handle released"
+                    : "audio context suspended (no hooked media) — device handle released", 4);
+            }
+        })
+        .catch((e) => {
+            if (tc.settings.debugMode) log(`audio context suspend failed: ${e && e.message}`, 2);
+        })
+        .finally(() => {
+            if (tc.vars.audioSuspendPromise === promise) tc.vars.audioSuspendPromise = null;
+        });
+    tc.vars.audioSuspendPromise = promise;
 }
 
 function registerMediaElement(element) {
@@ -943,6 +1816,7 @@ function registerMediaElement(element) {
     // Track all media elements (even page-managed ones) so applyState can
     // iterate knownMediaElements instead of calling querySelectorAll.
     if (tc.vars.knownMediaElements) tc.vars.knownMediaElements.add(element);
+    if (controlProfileReady && !tc.vars.isBlocked) ensurePageBridgeHeartbeat();
 
     // Attach the encrypted listener BEFORE the page-managed early return
     // below. The page-audio hook claims elements at creation time, so without
@@ -954,7 +1828,11 @@ function registerMediaElement(element) {
         if (element.dataset && element.dataset.vcEncryptedWatched !== "true") {
             element.dataset.vcEncryptedWatched = "true";
             element.addEventListener('encrypted', () => {
-                try { element.dataset.vcRestrictedMedia = "true"; } catch (e) {}
+                try {
+                    element.dataset.vcRestrictedMedia = "true";
+                    const source = getMediaSourceUrl(element);
+                    if (source) element.dataset.vcRestrictedMediaSource = source;
+                } catch (e) {}
                 // Invalidate boost limit cache since this element just became restricted.
                 invalidateBoostLimitCache();
             }, { passive: true });
@@ -1001,13 +1879,93 @@ function registerMediaElement(element) {
         hookIfPlaying();
     }, { passive: true });
     // v6.14: a new source must re-earn its EME decryption proof.
-    element.addEventListener('emptied', () => resetEmePending(element), { passive: true });
+    element.addEventListener('emptied', () => {
+        resetEmePending(element);
+    }, { passive: true });
     const scheduleSuspend = () => setTimeout(suspendAudioContextIfIdle, 250);
     for (const evt of ['pause', 'ended', 'emptied']) {
         element.addEventListener(evt, scheduleSuspend, { passive: true });
     }
 
     hookIfPlaying();
+}
+
+function reconnectIsolatedCapturedSource(element) {
+    const captured = tc.vars.capturedMediaSources && tc.vars.capturedMediaSources.get(element);
+    if (!captured) return false;
+    // Even a previously successful source goes silent if its AudioContext
+    // was closed by the page. A second MediaElementSource is impossible.
+    // Report failure rather than treating its old "connected" bit as sound.
+    if (!tc.vars.audioCtx || tc.vars.audioCtx.state === 'closed') {
+        element.dataset.vcFallbackReason = 'route-failed';
+        invalidateBoostLimitCache();
+        return false;
+    }
+    if (captured.connected) return true;
+
+    // createMediaElementSource() irreversibly captures the element. If its
+    // first .connect() fails, NEVER attempt another createMediaElementSource:
+    // retain this exact node and retry a connection whenever playback/state
+    // changes. Prefer the normal upstream analyser route.
+    try {
+        captured.source.connect(tc.vars.inputAnalyserNode);
+        captured.connected = true;
+        captured.bypassInputAnalyser = false;
+    } catch (initialError) {
+        // A direct input-analyser connection may fail on some media engines.
+        // Route through our existing gain/limiter instead of pretending
+        // element.volume can restore its now-detached native audio path.
+        try {
+            const param = tc.vars.gainNode.gain;
+            const now = tc.vars.audioCtx.currentTime;
+            const safeGain = tc.vars.isBlocked ? 1 :
+                (tc.vars.muted ? 0 : Math.max(0, Math.min(1, getGainValue(tc.vars.dB))));
+            param.cancelScheduledValues(now);
+            param.setValueAtTime(safeGain, now);
+            captured.source.connect(tc.vars.gainNode);
+            captured.connected = true;
+            captured.bypassInputAnalyser = true;
+            if (tc.settings.debugMode) {
+                log(`isolated source recovered through gain-node bypass: ${initialError && initialError.message}`, 3);
+            }
+        } catch (recoveryError) {
+            if (tc.settings.debugMode) {
+                log(`isolated captured source pending reconnect: ${recoveryError && recoveryError.message}`, 2);
+            }
+            element.dataset.vcFallbackReason = 'route-failed';
+            invalidateBoostLimitCache();
+            return false;
+        }
+    }
+    // A native fallback installed before capture must not keep attenuating
+    // the page-managed WebAudio source after connection recovery.
+    clearFallbackVolume(element);
+    delete element.dataset.vcFallbackReason;
+    invalidateBoostLimitCache();
+    return true;
+}
+
+function scheduleIsolatedCapturedSourceRetry(element) {
+    const captured = tc.vars.capturedMediaSources && tc.vars.capturedMediaSources.get(element);
+    if (!captured || captured.connected || captured.retryTimer || captured.retryCount >= 6) return;
+    captured.retryTimer = setTimeout(() => {
+        captured.retryTimer = null;
+        if (!tc.vars.audioCtx || tc.vars.audioCtx.state === 'closed' || captured.connected) return;
+        captured.retryCount = (captured.retryCount || 0) + 1;
+        if (reconnectIsolatedCapturedSource(element)) {
+            // A player may already be playing; no new 'play' event is
+            // guaranteed after our first failed AudioNode.connect().
+            // A successful retry can finish after playback was paused.
+            // Leave the audio device suspended until the next real play,
+            // instead of reviving Bluetooth/OS audio handles for idle media.
+            if (isMediaPlaying(element) && tc.vars.audioCtx.state === 'suspended') {
+                resumeAudioContext();
+            }
+            applyState();
+        } else {
+            scheduleIsolatedCapturedSourceRetry(element);
+        }
+    }, 250);
 }
 
 function connectOutput(element) {
@@ -1017,19 +1975,42 @@ function connectOutput(element) {
     }
 
     if (element.dataset.vcHooked === "true") {
+        if (!tc.vars.audioCtx || tc.vars.audioCtx.state === 'closed') {
+            // A MediaElementAudioSource cannot be recreated on another context.
+            // Do not pretend the stale route is healthy or bind a new GainNode
+            // to the dead context. Surface the limitation until navigation
+            // replaces the element.
+            element.dataset.vcFallbackReason = "route-failed";
+            if (tc.vars.mediaElements) tc.vars.mediaElements.delete(element);
+            invalidateBoostLimitCache();
+            log("Previously hooked media lost its AudioContext; route is unavailable until the element is replaced", 2);
+            return;
+        }
         if (tc.vars.mediaElements) tc.vars.mediaElements.add(element);
-        if (isMediaPlaying(element) && tc.vars.audioCtx && tc.vars.audioCtx.state === 'suspended') {
-            tc.vars.audioCtx.resume().then(applyState);
+        // Clamp before a previously captured route reconnects; otherwise its
+        // first block can play at another source's old positive gain.
+        guardConcurrentIsolatedNormalizer(element);
+        // Retry the original node, never create a second MediaElementSource.
+        if (!reconnectIsolatedCapturedSource(element)) scheduleIsolatedCapturedSourceRetry(element);
+        if (isMediaPlaying(element) && tc.vars.audioCtx.state === 'suspended') {
+            resumeAudioContext();
         }
         return;
     }
     if (!needsAudioRoute()) {
-        if (getGainValue(tc.vars.dB) < 1) applyFallbackVolume(element);
-        else clearFallbackVolume(element);
+        const gain = getGainValue(tc.vars.dB);
+        if (gain < 1 || tc.vars.muted) {
+            applyFallbackVolume(element);
+        } else if (tc.settings.debugRouteMode === "native" && (gain > 1 || tc.vars.mono)) {
+            applyFallbackVolume(element, "route-failed");
+        } else {
+            clearFallbackVolume(element);
+        }
         registerMediaElement(element);
         return;
     }
-    if (!isMediaPlaying(element) || !isAudibleMediaElement(element)) {
+    const forceEagerRoute = tc.settings.debugRouteMode === "webaudio";
+    if ((!isMediaPlaying(element) && !forceEagerRoute) || !isAudibleMediaElement(element)) {
         registerMediaElement(element);
         return;
     }
@@ -1054,6 +2035,23 @@ function connectOutput(element) {
     }
 
     if (!tc.vars.audioCtx || tc.vars.audioCtx.state === 'closed') {
+        // A GainNode belongs to exactly one AudioContext. Clear the stale node
+        // before constructing a replacement context or connect() will throw a
+        // cross-context InvalidAccessError.
+        tc.vars.gainNode = undefined;
+        tc.vars.inputAnalyserNode = undefined;
+        tc.vars.inputAnalyserBuffer = undefined;
+        tc.vars.limiterNode = undefined;
+        tc.vars.truePeakNode = undefined;
+        tc.vars.truePeakStatus = 'idle';
+        tc.vars.truePeakLoadPromise = null;
+        tc.vars.isolatedOutputRouteKind = null;
+        tc.vars.analyserNode = undefined;
+        tc.vars.analyserBuffer = undefined;
+        if (tc.vars.normalizerTimer !== null) {
+            clearInterval(tc.vars.normalizerTimer);
+            tc.vars.normalizerTimer = null;
+        }
         // If the context was closed (e.g. the page itself called .close()
         // on it, or a previous extension version closed it), create a fresh
         // one. Note: any elements previously hooked on the old context have
@@ -1061,16 +2059,26 @@ function connectOutput(element) {
         // return at the vcHooked check above means they cannot be re-hooked
         // here (createMediaElementSource throws on second call). Those
         // elements will fall back to native volume via applyFallbackVolume.
-        tc.vars.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        tc.vars.audioCtx.onstatechange = () => {
-            // Guard against null: the context may be suspended/closed and
-            // tc.vars.audioCtx may be reassigned before this handler fires.
-            if (!tc.vars.audioCtx) return;
-            if (tc.vars.audioCtx.state === 'running') applyState();
+        const context = new (window.AudioContext || window.webkitAudioContext)();
+        tc.vars.audioCtx = context;
+        context.onstatechange = () => {
+            // A closed/replaced context can deliver its final event after the
+            // replacement is already live; it must not alter its timer/graph.
+            if (tc.vars.audioCtx !== context) return;
+            // Browsers can suspend AudioContexts independently of our own
+            // idle suspend helper (power saving, device interruption). Stop
+            // the 100ms normalizer sampler on every non-running transition.
+            ensureIsolatedNormalizerTimer();
+            if (context.state === 'running') applyState();
         };
     }
 
-    if (!tc.vars.gainNode) createGainNode();
+    if (!tc.vars.gainNode && !createGainNode()) {
+        // Do not call createMediaElementSource() with an incomplete graph:
+        // native output would be detached with no usable path to speakers.
+        applyFallbackVolume(element, "route-failed");
+        return;
+    }
 
     // Ensure the tracking set exists
     if (!tc.vars.mediaElements) tc.vars.mediaElements = new Set();
@@ -1117,28 +2125,78 @@ function connectOutput(element) {
         }
 
         if (source) {
-            source.connect(tc.vars.gainNode);
-            tc.vars.gainNode.connect(tc.vars.audioCtx.destination);
-
+            if (!tc.vars.capturedMediaSources) tc.vars.capturedMediaSources = new WeakMap();
+            tc.vars.capturedMediaSources.set(element, {
+                source,
+                connected: false,
+                bypassInputAnalyser: false
+            });
+            // Claim the element before the first fallible connection so
+            // repeated attempts cannot create another MediaElementSource.
             element.dataset.vcHooked = "true";
             tc.vars.mediaElements.add(element);
+            // This captured node is not connected yet. Count it provisionally
+            // so a second playing source cannot leak the first source's boost
+            // on its very first decoded audio block.
+            guardConcurrentIsolatedNormalizer(element);
+            const sourceConnected = reconnectIsolatedCapturedSource(element);
+            if (!sourceConnected) scheduleIsolatedCapturedSourceRetry(element);
 
             // Wake up the AudioContext when media starts playing
             element.addEventListener('play', () => {
+                guardConcurrentIsolatedNormalizer(element);
+                if (!reconnectIsolatedCapturedSource(element)) return;
                 if (tc.vars.audioCtx && tc.vars.audioCtx.state === 'suspended') {
-                    tc.vars.audioCtx.resume().then(applyState);
+                    resumeAudioContext();
                 }
             });
 
+            // Isolated world has one gain for all captured media. A song
+            // boundary must clear stale boost before the next track plays,
+            // but never disrupt another concurrently playing captured source.
+            const resetIsolatedSongGain = (event) => {
+                if (!tc.vars.normalizerEnabled) return;
+                for (const other of tc.vars.mediaElements) {
+                    if (other !== element && isMediaPlaying(other) && isAudibleMediaElement(other)) return;
+                }
+                // A seek within the same song should retain existing
+                // attenuation but must NEVER carry positive automatic gain
+                // into a suddenly loud section.
+                const previousDb = Number(tc.vars.normalizerGainDb) || 0;
+                const retainedDb = event && event.type === 'seeking'
+                    ? Math.min(0, previousDb) : 0;
+                tc.vars.normalizerGainDb = retainedDb;
+                tc.vars.musicLevelState = null;
+                tc.vars.normalizerPeakDb = -Infinity;
+                if (!tc.vars.gainNode || !tc.vars.audioCtx) return;
+                try {
+                    const manual = tc.vars.isBlocked ? 1 : tc.vars.muted ? 0 : getGainValue(tc.vars.dB);
+                    const combined = manual * Math.pow(10, retainedDb / 20);
+                    const safeGain = tc.vars.isolatedOutputUsesLimiter === true
+                        ? combined : Math.min(1, combined);
+                    const now = tc.vars.audioCtx.currentTime;
+                    tc.vars.gainNode.gain.cancelScheduledValues(now);
+                    tc.vars.gainNode.gain.setValueAtTime(safeGain, now);
+                } catch (e) {
+                    if (tc.settings.debugMode) log(`song-boundary gain reset failed: ${e && e.message}`, 3);
+                }
+            };
+            // Seeking can jump from quiet intro to loud chorus without a
+            // source/ended event. Reset captured gain before it resumes.
+            element.addEventListener('seeking', resetIsolatedSongGain, { passive: true });
+            element.addEventListener('ended', resetIsolatedSongGain, { passive: true });
+            element.addEventListener('emptied', resetIsolatedSongGain, { passive: true });
             // Suspend the AudioContext when media stops to release the Bluetooth lock
             const checkSuspend = () => setTimeout(suspendAudioContextIfIdle, 250);
             for (const evt of ['volumechange', 'pause', 'ended', 'emptied']) {
                 element.addEventListener(evt, checkSuspend, { passive: true });
             }
 
-            // Remove any fallback adjustments we may have made earlier
-            clearFallbackVolume(element);
+            // Only release native fallback modifications after the
+            // captured source actually has a working WebAudio connection.
+            if (sourceConnected) clearFallbackVolume(element);
 
+            guardConcurrentIsolatedNormalizer();
             applyState();
             checkSuspend();
 
@@ -1153,7 +2211,8 @@ function connectOutput(element) {
                 element.style.border = "";
                 delete element.dataset.vcDebugBorder;
             }
-            log("Hook Success!", 4);
+            if (sourceConnected) log("Hook Success!", 4);
+            else log("Captured isolated source retained for retry; initial audio connection failed", 2);
         } else {
             // Fallback: if we can't create an audio node, adjust element.volume directly so user notices changes
             applyFallbackVolume(element, "route-failed");
@@ -1161,7 +2220,7 @@ function connectOutput(element) {
         }
 
     } catch (e) {
-        log(`connectOutput outer failure: ${e && e.message}`, 1);
+        log(`connectOutput outer failure: ${e && e.message}`, 2);
         applyFallbackVolume(element, "route-failed");
         if (tc.settings.debugMode) element.style.border = "5px solid red";
     }
@@ -1199,14 +2258,91 @@ function initWhenReady() {
 }
 
 function extractRootDomain(url) {
-    return sharedExtractRootDomain(url, { fileValue: "file" });
-} 
+    return sharedExtractRootDomain(url);
+}
+
+async function resolveControlUrl() {
+    if (isTopFrame()) return window.location.href;
+    if (profileControlUrl) return profileControlUrl;
+
+    try {
+        const response = await runtimeSendMessage({ command: "getTopTabUrl" });
+        if (response && typeof response.url === "string" && response.url) {
+            return response.url;
+        }
+    } catch (e) {
+        if (tc.settings.debugMode) log(`top-tab URL lookup failed: ${e && e.message}`, 3);
+    }
+
+    // Fall back to the frame URL only if the background is temporarily
+    // unavailable. A later storage change/navigation will retry start().
+    return window.location.href;
+}
+
+function normalizeDebugRouteMode(value) {
+    return value === "webaudio" || value === "native" ? value : "auto";
+}
+
+function applyEffectiveDebugSettings(data, controlUrl) {
+    const previous = {
+        debugMode: tc.settings.debugMode,
+        forceDrmCapture: tc.settings.forceDrmCapture,
+        forceCorsCapture: tc.settings.forceCorsCapture,
+        debugRouteMode: tc.settings.debugRouteMode
+    };
+
+    // Global options remain the defaults for every site.
+    tc.settings.debugMode = !!data.debugMode;
+    tc.settings.forceDrmCapture = !!data.forceDrmCapture;
+    tc.settings.forceCorsCapture = !!data.forceCorsCapture;
+    tc.settings.debugRouteMode = normalizeDebugRouteMode(data.debugRouteMode);
+
+    // Per-site debug overrides are independent from Remembered Audio. During
+    // the one-time migration, keep the legacy embedded object as a transient
+    // fallback so an existing DRM/CORS override never blinks off.
+    const siteSettingsKey = getSiteSettingsKey(data.siteSettings || {}, controlUrl);
+    const siteDebugKey = getSiteSettingsKey(data.siteDebugSettings || {}, controlUrl);
+    const separatedDebug = siteDebugKey ? data.siteDebugSettings[siteDebugKey] : null;
+    const legacySettings = siteSettingsKey ? data.siteSettings[siteSettingsKey] : null;
+    const legacyDebug = !data.siteDebugSettingsSeparatedV1 &&
+        legacySettings && legacySettings.debug && typeof legacySettings.debug === "object"
+        ? legacySettings.debug
+        : null;
+    const siteDebug = separatedDebug && typeof separatedDebug === "object"
+        ? separatedDebug
+        : legacyDebug;
+
+    if (siteDebug) {
+        if (siteDebug.debugMode !== undefined) tc.settings.debugMode = !!siteDebug.debugMode;
+        if (siteDebug.forceDrmCapture !== undefined) tc.settings.forceDrmCapture = !!siteDebug.forceDrmCapture;
+        if (siteDebug.forceCorsCapture !== undefined) tc.settings.forceCorsCapture = !!siteDebug.forceCorsCapture;
+        if (siteDebug.debugRouteMode !== undefined) {
+            tc.settings.debugRouteMode = normalizeDebugRouteMode(siteDebug.debugRouteMode);
+        }
+    }
+
+    const changed =
+        previous.debugMode !== tc.settings.debugMode ||
+        previous.forceDrmCapture !== tc.settings.forceDrmCapture ||
+        previous.forceCorsCapture !== tc.settings.forceCorsCapture ||
+        previous.debugRouteMode !== tc.settings.debugRouteMode;
+
+    if (changed) {
+        invalidateBoostLimitCache();
+        lastSyncedPageAudioState = null;
+    }
+
+    return siteSettingsKey;
+}
 
 async function start() {
     if (!browserAPI) return;
 
+    const generation = ++startGeneration;
+    controlProfileReady = false;
     try {
-        const data = await storageGet({ fqdns: [], whitelist: [], whitelistMode: false, siteSettings: {}, debugMode: false, legacyTwitchDefaultsPurged: false });
+        const data = await storageGet({ fqdns: [], whitelist: [], whitelistMode: false, whitelistSeparatedV1: false, siteSettings: {}, siteNormalizerSettings: {}, normalizerDefaultEnabled: false, siteDebugSettings: {}, siteDebugSettingsSeparatedV1: false, debugMode: false, forceDrmCapture: false, forceCorsCapture: false, debugRouteMode: "auto", normalizerConfig: DEFAULT_NORMALIZER_CONFIG, legacyTwitchDefaultsPurged: false });
+        if (generation !== startGeneration) return;
 
         // One-time migration (issue #69): V4-era builds seeded default
         // blocklist entries with paths ("www.twitch.tv/*/clip/*",
@@ -1214,74 +2350,127 @@ async function start() {
         // v6.11's www-stripping normalization they matched the whole
         // twitch.tv site, silently deactivating the extension there.
         if (!data.legacyTwitchDefaultsPurged) {
+            // Apply the migration view locally so this page is never blocked by
+            // obsolete defaults. The background owns the actual serialized
+            // storage mutation, avoiding a content-script vs Options race.
             const purged = purgeLegacyDefaultBlocklist(data.fqdns || []);
             data.fqdns = purged.list;
-            try {
-                await storageSet(Object.assign(
-                    purged.changed ? { fqdns: purged.list } : {},
-                    { legacyTwitchDefaultsPurged: true }
-                ));
-            } catch (e) {
-                if (tc.settings.debugMode) log(`legacy blocklist purge failed: ${e && e.message}`, 2);
-            }
         }
 
-        if (data.debugMode !== undefined) tc.settings.debugMode = data.debugMode;
-
-        const currentDomain = extractRootDomain(window.location.href);
+        if (generation !== startGeneration) return;
+        const controlUrl = await resolveControlUrl();
+        if (generation !== startGeneration) return;
+        if (!isTopFrame() && controlUrl) profileControlUrl = controlUrl;
+        const currentDomain = extractRootDomain(controlUrl);
+        const siteSettingsKey = applyEffectiveDebugSettings(data, controlUrl);
+        const previousNormalizerMode = tc.settings.normalizerConfig && tc.settings.normalizerConfig.mode;
+        tc.settings.normalizerConfig = normalizeNormalizerConfig(data.normalizerConfig);
+        // Applying new loudness rules must not reuse automatic boost earned
+        // under the old mode, even until the next 100 ms meter tick.
+        if (previousNormalizerMode !== tc.settings.normalizerConfig.mode) {
+            tc.vars.normalizerGainDb = 0;
+            tc.vars.musicLevelState = null;
+            tc.vars.normalizerPeakDb = -Infinity;
+        }
+        const normalizerSettingsKey = getSiteSettingsKey(data.siteNormalizerSettings || {}, controlUrl);
+        const resolvedNormalizerEnabled = normalizerSettingsKey
+            ? Boolean(data.siteNormalizerSettings[normalizerSettingsKey]?.enabled)
+            : Boolean(data.normalizerDefaultEnabled);
+        if (tc.vars.normalizerEnabled !== resolvedNormalizerEnabled) {
+            tc.vars.normalizerGainDb = 0;
+            tc.vars.musicLevelState = null;
+            tc.vars.normalizerPeakDb = -Infinity;
+        }
+        tc.vars.normalizerEnabled = resolvedNormalizerEnabled;
 
         // Debug: show state used to decide blocking
         if (tc.settings.debugMode) {
-            log(`start(): domain=${currentDomain} whitelistMode=${data.whitelistMode} fqdns=[${(data.fqdns||[]).slice(0,5).join(',')}] siteSettingsCount=${Object.keys(data.siteSettings||{}).length}`, 4);
+            log(`start(): controlUrl=${controlUrl} domain=${currentDomain} whitelistMode=${data.whitelistMode} fqdns=[${(data.fqdns||[]).slice(0,5).join(',')}] siteSettingsCount=${Object.keys(data.siteSettings||{}).length}`, 4);
         }
 
         let blocked = false;
         if (data.whitelistMode) {
-            // Whitelist is derived from remembered sites (siteSettings)
-            const remembered = Object.keys(data.siteSettings || {});
-            if (tc.settings.debugMode) log(`start(): remembered samples=[${remembered.slice(0,5).join(',')}]`, 4);
-            if (!getSiteSettingsKey(data.siteSettings || {}, currentDomain)) blocked = true;
+            // Whitelist authorization is independent from Remembered Settings.
+            // This lets allowed tabs retain independent temporary controls
+            // through playlist/SPA transitions without saving them to storage.
+            const explicitAllowed = (data.whitelist || []).some(entry => isUrlRememberedByEntry(controlUrl, entry));
+            const legacyAllowed = !data.whitelistSeparatedV1 && Boolean(siteSettingsKey);
+            const allowed = explicitAllowed || legacyAllowed;
+            if (tc.settings.debugMode) log(`start(): whitelist samples=[${(data.whitelist || []).slice(0,5).join(',')}]`, 4);
+            if (!allowed) blocked = true;
         } else {
             // Path-aware matching (issue #69): legacy path entries like
             // "www.twitch.tv/*/clip/*" scope to their path and no longer
             // block the whole domain.
-            if (isUrlBlockedByEntries(window.location.href, data.fqdns || [])) blocked = true;
+            if (isUrlBlockedByEntries(controlUrl, data.fqdns || [])) blocked = true;
         }
 
         // Debug: log final decision
         if (tc.settings.debugMode) log(`start(): blocked=${blocked}`, 4);
 
-        // Ensure the content script's blocked flag reflects the current state (clear it when unblocked)
+        // Entering or leaving the blocklist must not bring back old
+        // automatic boost. A fast block/unblock could happen before the
+        // 100ms normalizer sampler clears its previous +dB gain.
+        if (tc.vars.isBlocked !== blocked) {
+            tc.vars.normalizerGainDb = 0;
+            tc.vars.musicLevelState = null;
+            tc.vars.normalizerPeakDb = -Infinity;
+            lastSyncedPageAudioState = null;
+        }
         tc.vars.isBlocked = blocked;
+        controlProfileReady = true;
         if (blocked) {
+            // Restore isolated-world fallback volume/mute immediately too. A
+            // block/whitelist change from the Options page does not reload the
+            // tab, so returning before applyState() left DRM/CORS fallback
+            // attenuation or a native mute stuck on the live player.
+            lastSyncedPageAudioState = null;
             applyState();
-            ensurePageBridgeResync();
-            ensurePageBridgeHeartbeat();
+            stopPageBridgeTimers();
+            stopFrameReporting();
+            stopBoostLimitObserver();
             return;
         }
 
-        const siteSettingsKey = getSiteSettingsKey(data.siteSettings, currentDomain);
+        setupBoostLimitObserver();
+        startFrameReporting();
+
         if (siteSettingsKey) {
             const s = data.siteSettings[siteSettingsKey];
-            if (s.volume !== undefined) tc.vars.dB = normalizeDb(s.volume);
+            if (s.volume !== undefined) {
+                tc.vars.requestedDb = normalizeDb(s.volume);
+                tc.vars.dB = tc.vars.requestedDb;
+            }
             if (s.mono !== undefined) tc.vars.mono = s.mono;
-            // Restore the remembered mute too: "muted" is persisted as part of
-            // the remembered triple (and re-applied when the popup opens), so
-            // leaving it out here meant a remembered-muted site audibly played
-            // after every navigation until the popup happened to be opened.
             if (s.muted !== undefined) tc.vars.muted = Boolean(s.muted);
         }
+        // With Remember off, preserve unsaved volume/mono/mute inside this
+        // document/tab across SPA navigation and playlist changes. New tabs
+        // and actual reloads still start from default 0 dB controls.
 
         applyState();
-        ensurePageBridgeResync();
+        // A blocked start stops both timers, while a fast unblock can happen
+        // before the hook's watchdog resets and re-announces hookReady. Always
+        // restart the keepalive on the unblocked path so the hook cannot time
+        // out and restore native audio shortly after re-enabling.
         ensurePageBridgeHeartbeat();
         initWhenReady();
     } catch (e) {
         if (tc.settings.debugMode) log(`start() storage read failed: ${e && e.message}`, 2);
+        if (generation !== startGeneration) return;
+        // A storage/runtime failure must fail open to native audio. Otherwise
+        // the MAIN-world preflight has no authenticated state to consume and
+        // can keep playback muted until its emergency timeout.
+        tc.vars.isBlocked = true;
+        controlProfileReady = true;
+        lastSyncedPageAudioState = null;
+        applyState();
+        stopPageBridgeTimers();
+        stopFrameReporting();
+        stopBoostLimitObserver();
     }
 }
 
-setupBoostLimitObserver();
 start();
 
 // Listen for requests from the page-audio hook (e.g., when it reactivates
@@ -1290,12 +2479,70 @@ window.addEventListener("message", (event) => {
     if (event.source !== window) return;
     const data = event.data;
     if (!data || data.source !== PAGE_BRIDGE_TARGET || data.target !== PAGE_BRIDGE_SOURCE) return;
+    if (data.token !== PAGE_BRIDGE_TOKEN) return;
+
+    if (data.command === "locationChanged") {
+        if (isTopFrame()) {
+            // Never trust a URL supplied by MAIN-world page code. The current
+            // document URL is authoritative and cannot be forged by postMessage.
+            profileControlUrl = window.location.href;
+            start();
+            runtimeSendMessage({ command: "topUrlChanged", url: profileControlUrl }).catch(() => {});
+        }
+        return;
+    }
 
     // The hook's aggregate page restriction (covers detached/shadow-DOM media
     // the document scan cannot see) just appeared or cleared. Drop our cached
     // verdict so the next state query reflects it immediately.
     if (data.command === "pageRestrictionChanged") {
         invalidateBoostLimitCache();
+        if (!isTopFrame()) reportFrameBoostLimit(true);
+        return;
+    }
+
+    if (data.command === "pageActivity") {
+        ensurePageBridgeHeartbeat();
+        return;
+    }
+
+    if (data.command === "hookReset") {
+        // The MAIN-world hook's watchdog restored native audio and dropped
+        // its bridge token (for example during a throttled-tab heartbeat
+        // gap). Drop our cached handshake state and re-send immediately so it
+        // re-adopts this token and re-applies extension state.
+        tc.vars.pageHookReady = false;
+        lastSyncedPageAudioState = null;
+        stopPageBridgeHandshakeRetry();
+        if (controlProfileReady && !tc.vars.isBlocked) syncPageAudioHook();
+        return;
+    }
+
+    if (data.command === "hookReady") {
+        // The MAIN-world hook answered our handshake: injection definitively
+        // succeeded (a CSP-blocked fallback script would never announce).
+        // Start the keepalive heartbeat so the hook's watchdog can detect
+        // extension reloads even on idle pages (stops on disable/block).
+        tc.vars.pageHookReady = true;
+        stopPageBridgeHandshakeRetry();
+        if (!tc.vars.isBlocked) ensurePageBridgeHeartbeat();
+        return;
+    }
+
+    if (data.command === "meterUpdate") {
+        // Ignore an in-flight page meter tick if Normalize was just disabled
+        // or the site became blocked. Otherwise it could restore the old
+        // automatic gain after our blocklist/Normalize reset.
+        if (!tc.vars.normalizerEnabled || tc.vars.isBlocked) return;
+        // Chrome's JSON-based extension messaging may turn non-finite
+        // numbers into null. A null peak means silence/unknown, never 0
+        // dBFS (full-scale), and missing gain must not become NaN.
+        tc.vars.normalizerPeakDb =
+            typeof data.peakDb === "number" && Number.isFinite(data.peakDb)
+                ? data.peakDb : -Infinity;
+        tc.vars.normalizerGainDb =
+            typeof data.normalizerGainDb === "number" && Number.isFinite(data.normalizerGainDb)
+                ? data.normalizerGainDb : 0;
         return;
     }
 
@@ -1305,6 +2552,7 @@ window.addEventListener("message", (event) => {
     // the state, even if it hasn't changed from our perspective.
     lastSyncedPageAudioState = null;
     syncPageAudioHook();
+    ensurePageBridgeHeartbeat();
 });
 
 // Keep content script state in sync when settings change in the extension UI
@@ -1314,18 +2562,26 @@ if (browserAPI && browserAPI.storage && browserAPI.storage.onChanged) {
 
         if (tc.settings.debugMode) log(`onChanged: keys=[${Object.keys(changes).join(',')}]`, 4);
 
-        // Re-evaluate blocking and apply site settings in a single pass.
-        // Previously this called start() AND a separate siteSettings handler,
-        // causing double storage reads, double applyState() calls, and potential
-        // race conditions if the two reads completed in different orders.
-        if (changes.whitelistMode || changes.fqdns || changes.siteSettings) {
+        // Re-evaluate blocking, remembered audio state, and effective debug
+        // settings in one pass. This is important for per-site debug: a global
+        // change must not overwrite a remembered site's explicit override.
+        if (
+            changes.whitelistMode ||
+            changes.whitelistSeparatedV1 ||
+            changes.whitelist ||
+            changes.fqdns ||
+            changes.siteSettings ||
+            changes.siteNormalizerSettings ||
+            changes.normalizerDefaultEnabled ||
+            changes.normalizerConfig ||
+            changes.siteDebugSettings ||
+            changes.siteDebugSettingsSeparatedV1 ||
+            changes.debugMode ||
+            changes.forceDrmCapture ||
+            changes.forceCorsCapture ||
+            changes.debugRouteMode
+        ) {
             start();
-        }
-
-        // Update debug mode live
-        if (changes.debugMode) {
-            tc.settings.debugMode = !!changes.debugMode.newValue;
-            syncPageAudioHook();
         }
     });
 }

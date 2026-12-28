@@ -1,0 +1,96 @@
+name: Real streaming-site playback probes
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - 'cs.js'
+      - 'page-audio-hook.js'
+      - 'shared.js'
+      - 'background.js'
+      - 'popup.js'
+      - 'options.js'
+      - 'scripts/chromium-real-sites.mjs'
+      - 'scripts/true-peak-lookahead.mjs'
+      - 'scripts/chromium-functional-smoke.mjs'
+      - '.github/workflows/real-sites.yml'
+      - 'manifest.json'
+      - 'popup.html'
+      - 'popup.css'
+      - 'options.html'
+      - 'options.css'
+      - 'scripts/build.ps1'
+      - 'scripts/minify.mjs'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tampermonkey/**'
+      - 'scripts/build-userscript.mjs'
+  pull_request:
+    paths:
+      - 'cs.js'
+      - 'page-audio-hook.js'
+      - 'shared.js'
+      - 'background.js'
+      - 'popup.js'
+      - 'options.js'
+      - 'scripts/chromium-real-sites.mjs'
+      - 'scripts/true-peak-lookahead.mjs'
+      - 'scripts/chromium-functional-smoke.mjs'
+      - '.github/workflows/real-sites.yml'
+      - 'manifest.json'
+      - 'popup.html'
+      - 'popup.css'
+      - 'options.html'
+      - 'options.css'
+      - 'scripts/build.ps1'
+      - 'scripts/minify.mjs'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tampermonkey/**'
+      - 'scripts/build-userscript.mjs'
+
+permissions:
+  contents: read
+
+# Keep the latest probe for each branch, instead of queuing obsolete runs.
+concurrency:
+  group: streaming-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  real-sites:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git init .
+          git remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git fetch --force --no-tags --depth=1 origin "$env:GITHUB_REF"
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch current revision" }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Could not check out current revision" }
+
+      - name: Install pinned build dependencies
+        run: npm ci
+
+      - name: Build Chrome extension
+        shell: powershell
+        run: .\scripts\build.ps1
+
+      - name: Extract packaged Chrome extension
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = @(Get-ChildItem -LiteralPath dist -Filter "volume-control-chrome-v*.zip")
+          if ($zip.Count -ne 1) { throw "Expected one Chrome ZIP" }
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath "dist/real-site-chrome" -Force
+
+      - name: Probe actual public streaming sites in Chromium
+        env:
+          VC_EXTENSION_DIR: dist/real-site-chrome
+        run: node scripts/chromium-real-sites.mjs

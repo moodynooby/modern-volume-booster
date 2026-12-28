@@ -1,0 +1,207 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-21T17:59:33.784Z",
+  "repository": "Chaython/volumecontrol",
+  "firefox": {
+    "status": "available",
+    "addonName": {
+      "en-CA": "Volume Control [Boost volume]"
+    },
+    "averageDailyUsers": 82842,
+    "weeklyDownloads": 3249,
+    "rating": 3.8349,
+    "url": "https://addons.mozilla.org/en-US/firefox/addon/volume-control-boost-volume/"
+  },
+  "edge": {
+    "status": "available",
+    "extensionId": "ipbghdjdmefdioebhaneohmkidjakfbc",
+    "url": "https://microsoftedge.microsoft.com/addons/detail/ipbghdjdmefdioebhaneohmkidjakfbc",
+    "activeInstallCount": 750,
+    "rating": 4,
+    "ratingCount": 4,
+    "version": "7.0",
+    "lastUpdated": 1792902607.092414,
+    "message": "Public listing metadata only; weekly users, daily installs, and impressions require Partner Center analytics."
+  },
+  "github": {
+    "status": "available",
+    "stars": 108,
+    "forks": 17,
+    "watchers": 3,
+    "url": "https://github.com/Chaython/volumecontrol",
+    "traffic": {
+      "status": "available",
+      "views": [
+        {
+          "timestamp": "2026-12-07T00:00:00Z",
+          "count": 3,
+          "uniques": 2
+        },
+        {
+          "timestamp": "2026-12-08T00:00:00Z",
+          "count": 4,
+          "uniques": 4
+        },
+        {
+          "timestamp": "2026-12-09T00:00:00Z",
+          "count": 10,
+          "uniques": 9
+        },
+        {
+          "timestamp": "2026-12-10T00:00:00Z",
+          "count": 5,
+          "uniques": 5
+        },
+        {
+          "timestamp": "2026-12-11T00:00:00Z",
+          "count": 15,
+          "uniques": 7
+        },
+        {
+          "timestamp": "2026-12-12T00:00:00Z",
+          "count": 7,
+          "uniques": 5
+        },
+        {
+          "timestamp": "2026-12-13T00:00:00Z",
+          "count": 11,
+          "uniques": 9
+        },
+        {
+          "timestamp": "2026-12-14T00:00:00Z",
+          "count": 4,
+          "uniques": 3
+        },
+        {
+          "timestamp": "2026-12-15T00:00:00Z",
+          "count": 7,
+          "uniques": 4
+        },
+        {
+          "timestamp": "2026-12-16T00:00:00Z",
+          "count": 20,
+          "uniques": 10
+        },
+        {
+          "timestamp": "2026-12-17T00:00:00Z",
+          "count": 5,
+          "uniques": 5
+        },
+        {
+          "timestamp": "2026-12-18T00:00:00Z",
+          "count": 8,
+          "uniques": 6
+        },
+        {
+          "timestamp": "2026-12-19T00:00:00Z",
+          "count": 7,
+          "uniques": 3
+        },
+        {
+          "timestamp": "2026-12-20T00:00:00Z",
+          "count": 7,
+          "uniques": 7
+        }
+      ],
+      "totalViews": 113,
+      "uniqueVisitors": 75,
+      "clones": [
+        {
+          "timestamp": "2026-12-07T00:00:00Z",
+          "count": 15,
+          "uniques": 10
+        },
+        {
+          "timestamp": "2026-12-08T00:00:00Z",
+          "count": 144,
+          "uniques": 58
+        },
+        {
+          "timestamp": "2026-12-09T00:00:00Z",
+          "count": 183,
+          "uniques": 84
+        },
+        {
+          "timestamp": "2026-12-10T00:00:00Z",
+          "count": 5,
+          "uniques": 4
+        },
+        {
+          "timestamp": "2026-12-11T00:00:00Z",
+          "count": 12,
+          "uniques": 7
+        },
+        {
+          "timestamp": "2026-12-12T00:00:00Z",
+          "count": 9,
+          "uniques": 7
+        },
+        {
+          "timestamp": "2026-12-13T00:00:00Z",
+          "count": 12,
+          "uniques": 7
+        },
+        {
+          "timestamp": "2026-12-14T00:00:00Z",
+          "count": 5,
+          "uniques": 5
+        },
+        {
+          "timestamp": "2026-12-15T00:00:00Z",
+          "count": 27,
+          "uniques": 17
+        },
+        {
+          "timestamp": "2026-12-16T00:00:00Z",
+          "count": 22,
+          "uniques": 12
+        },
+        {
+          "timestamp": "2026-12-17T00:00:00Z",
+          "count": 7,
+          "uniques": 6
+        },
+        {
+          "timestamp": "2026-12-18T00:00:00Z",
+          "count": 11,
+          "uniques": 8
+        },
+        {
+          "timestamp": "2026-12-19T00:00:00Z",
+          "count": 25,
+          "uniques": 17
+        },
+        {
+          "timestamp": "2026-12-20T00:00:00Z",
+          "count": 50,
+          "uniques": 23
+        }
+      ],
+      "totalClones": 527,
+      "uniqueCloners": 242,
+      "referrers": [
+        {
+          "referrer": "Google",
+          "count": 16,
+          "uniques": 13
+        },
+        {
+          "referrer": "github.com",
+          "count": 4,
+          "uniques": 3
+        },
+        {
+          "referrer": "prod.outgoing.prod.webservices.mozgcp.net",
+          "count": 4,
+          "uniques": 3
+        },
+        {
+          "referrer": "search.brave.com",
+          "count": 3,
+          "uniques": 1
+        }
+      ],
+      "error": null
+    }
+  }
+}
