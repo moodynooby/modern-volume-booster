@@ -84,7 +84,7 @@ jobs:
                           $_ -match '^tampermonkey/' -or
                           $_ -in @(
                               'manifest.json',
-                              'ico.svg',
+                              'icon.svg',
                               'chrome.png',
                               'package.json',
                               'package-lock.json',

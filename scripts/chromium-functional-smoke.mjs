@@ -127,7 +127,7 @@ try {
         for (const candidate of extensionTargets) {
             const session = await cdp.attach(candidate.targetId);
             const manifest = await cdp.eval(session, 'chrome.runtime.getManifest()');
-            if (manifest?.name === 'Volume Control') {
+            if (manifest?.name === 'Volume Control' || manifest?.name === 'BoomRotary') {
                 ext = candidate;
                 break;
             }

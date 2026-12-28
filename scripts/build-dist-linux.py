@@ -53,5 +53,5 @@ def write_package(browser: str, icon: str) -> None:
 
 
 if __name__ == "__main__":
-    write_package("firefox", "ico.svg")
+    write_package("firefox", "icon.svg")
     write_package("chrome", "chrome.png")

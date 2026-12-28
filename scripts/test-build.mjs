@@ -24,7 +24,7 @@ copyFileSync(join(root, 'scripts/minify.mjs'), join(fixtureRoot, 'scripts/minify
 copyFileSync(join(root, 'scripts/bundle-true-peak.mjs'), join(fixtureRoot, 'scripts/bundle-true-peak.mjs'));
 copyFileSync(join(root, 'scripts/true-peak-lookahead.mjs'), join(fixtureRoot, 'scripts/true-peak-lookahead.mjs'));
 const assets = readdirSync(root).filter(name => /\.(js|html|css)$/.test(name) || name === 'LICENSE');
-for (const name of [...assets, 'manifest.json', 'ico.svg', 'chrome.png']) {
+for (const name of [...assets, 'manifest.json', 'icon.svg', 'chrome.png']) {
     copyFileSync(join(root, name), join(fixtureRoot, name));
 }
 copyFileSync(new URL('./fixtures/build-regression.js', import.meta.url), join(fixtureRoot, 'build-regression.js'));
@@ -99,13 +99,13 @@ for (const browser of ['chrome', 'firefox']) {
             assert.equal('service_worker' in packageManifest.background, false);
             assert.deepEqual(packageManifest.background.scripts, ['shared.js', 'background.js']);
             assert.ok(packageManifest.browser_specific_settings?.gecko);
-            assert.deepEqual(packageManifest.icons, { '96': 'ico.svg' });
+            assert.deepEqual(packageManifest.icons, { '96': 'icon.svg' });
             assert.equal('web_accessible_resources' in packageManifest, false);
         }
     });
 
     test(`${browser}: ZIP contains exactly the packaged extension files`, () => {
-        const icon = browser === 'chrome' ? 'chrome.png' : 'ico.svg';
+        const icon = browser === 'chrome' ? 'chrome.png' : 'icon.svg';
         const zipPath = join(
             fixtureRoot,
             'dist',

@@ -125,7 +125,7 @@ jobs:
               if (-not (Test-Path -LiteralPath "$target/manifest.json")) { throw "$browser package has no root manifest." }
               $manifest = Get-Content -Raw -LiteralPath "$target/manifest.json" | ConvertFrom-Json
               if ([string]$manifest.version -ne $version) { throw "$browser package version mismatch." }
-              if ($browser -eq "firefox" -and -not (Test-Path -LiteralPath "$target/ico.svg")) { throw "Firefox package must contain ico.svg." }
+              if ($browser -eq "firefox" -and -not (Test-Path -LiteralPath "$target/icon.svg")) { throw "Firefox package must contain icon.svg." }
               if ($browser -eq "chrome" -and -not (Test-Path -LiteralPath "$target/chrome.png")) { throw "Chromium package must contain chrome.png." }
           }
 
