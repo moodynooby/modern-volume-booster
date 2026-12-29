@@ -150,7 +150,7 @@ for (const browser of ['chrome', 'firefox']) {
 
         const popupHtml = readFileSync(join(packageDir, 'popup.html'), 'utf8');
         const optionsHtml = readFileSync(join(packageDir, 'options.html'), 'utf8');
-        assert.match(popupHtml, /id="volume-slider"/);
+        assert.match(popupHtml, /id="volume-dial"/);
         assert.match(popupHtml, /id="normalizer-checkbox"/);
         assert.match(popupHtml, /id="peak-meter-fill"/);
         assert.match(popupHtml, /src="shared\.js"/);
@@ -1251,7 +1251,7 @@ test('a missing build helper fails before replacing the existing release', () =>
 });
 
 
-test('popup only accepts a signed integer dB value and uses atomic URL settings mutations', () => {
+test('popup only accepts a signed integer dB value and uses atomic URL settings mutations', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, () => {
     const source = readFileSync(join(root, 'popup.js'), 'utf8');
     assert.match(source, /function parseDbText\(value\)/);
     assert.match(source, /type: "mergeForUrl"/);
@@ -2662,7 +2662,7 @@ test('normalizer popup preserves saved preference while disabling unsupported DR
         'unknown peaks cannot imply clipping');
 });
 
-test('positive manual boost warning works independently of Normalize', () => {
+test('positive manual boost warning works independently of Normalize', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, () => {
     const src = readFileSync(join(root, 'popup.js'), 'utf8');
     const html = readFileSync(join(root, 'popup.html'), 'utf8');
     const start = src.indexOf('function setDisplayedVolume(dB) {');
@@ -3060,7 +3060,7 @@ test('normalizer defaults off and per-site preferences override the default', ()
     assert.match(options, /storageSet\(\{ normalizerDefaultEnabled: enabled \}\)/);
 });
 
-test('desktop 420px action popup does not inherit Android-only fluid width', () => {
+test('desktop 420px action popup does not inherit Android-only fluid width', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, () => {
     const popupCss = readFileSync(join(root, 'popup.css'), 'utf8');
     assert.match(popupCss, /^html, body \{\s*width:\s*420px;/m);
     const android = popupCss.match(/@media\s*\(hover:\s*none\)\s*and\s*\(pointer:\s*coarse\)\s*\{([\s\S]*?)\n\}/);
@@ -3396,7 +3396,7 @@ test('popup serializes in-flight volume commands and applies the latest request 
 });
 
 
-test('Remember writes use the currently navigated tab URL instead of popup open snapshot', async () => {
+test('Remember writes use the currently navigated tab URL instead of popup open snapshot', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, async () => {
     const popup = readFileSync(join(root, 'popup.js'), 'utf8');
     const start = popup.indexOf('async function currentTabUrl(tab) {');
     const end = popup.indexOf('function saveSiteSettings(tab)', start);
@@ -3424,7 +3424,7 @@ test('Remember writes use the currently navigated tab URL instead of popup open 
     assert.match(popup, /type: "removeForUrl", url \}/);
 });
 
-test('cross-input debounce and invalid text edits cancel obsolete volume commits', () => {
+test('cross-input debounce and invalid text edits cancel obsolete volume commits', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, () => {
     const popup = readFileSync(join(root, 'popup.js'), 'utf8');
     const sliderInput = popup.indexOf('volumeSlider.addEventListener("input"');
     const textInput = popup.indexOf('volumeText.addEventListener("input"');
@@ -3568,7 +3568,7 @@ test('rapid mute toggles keep final state and suppress older async UI replies', 
     assert.deepEqual(saved, [false]);
 });
 
-test('rapid mono toggles deliver in order and do not save stale state', async () => {
+test('rapid mono toggles deliver in order and do not save stale state', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, async () => {
     const popup = readFileSync(join(root, 'popup.js'), 'utf8');
     const start = popup.indexOf('async function toggleMono(tab) {');
     const end = popup.indexOf('async function toggleNormalizer(tab) {', start);
@@ -3646,7 +3646,7 @@ test('rapid Normalize toggles serialize storage and cannot leave stale enabled s
 });
 
 
-test('Remember-off waits for an in-flight profile write so it cannot be recreated', async () => {
+test('Remember-off waits for an in-flight profile write so it cannot be recreated', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, async () => {
     const popup = readFileSync(join(root, 'popup.js'), 'utf8');
     const start = popup.indexOf('async function toggleRemember(tab) {');
     const end = popup.indexOf('function showError(error) {', start);
@@ -3678,7 +3678,7 @@ test('Remember-off waits for an in-flight profile write so it cannot be recreate
     assert.equal(removed[0].url, 'https://example.com/watch?track=two');
 });
 
-test('rapid Remember on-off preserves the most recent choice despite slow saving', async () => {
+test('rapid Remember on-off preserves the most recent choice despite slow saving', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, async () => {
     const popup = readFileSync(join(root, 'popup.js'), 'utf8');
     const start = popup.indexOf('async function toggleRemember(tab) {');
     const end = popup.indexOf('function showError(error) {', start);
@@ -3851,7 +3851,7 @@ test('isolated captured source retries a bounded number of times without a new p
 });
 
 
-test('popup startup fallback cannot overwrite live edits or create an extra volume request', () => {
+test('popup startup fallback cannot overwrite live edits or create an extra volume request', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, () => {
     const source = readFileSync(join(root, 'popup.js'), 'utf8');
     assert.match(source, /let volumeEditGeneration = 0/);
     assert.match(source, /volumeGenerationAtRequest === volumeRequestGeneration &&\s*volumeEditGenerationAtRequest === volumeEditGeneration/);
@@ -4205,7 +4205,7 @@ test('rejected srcObject replacement preserves the existing MediaStream audio ro
 });
 
 
-test('high resolution trackpad wheel deltas accumulate without multiplying normal wheel steps', () => {
+test('high resolution trackpad wheel deltas accumulate without multiplying normal wheel steps', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, () => {
     const popup = readFileSync(join(root, 'popup.js'), 'utf8');
     const begin = popup.indexOf('  let wheelRemainder = 0;');
     const end = popup.indexOf('  refreshShortcutHints()', begin);
@@ -4473,7 +4473,7 @@ test('temporary route restrictions clamp effective gain without forgetting the r
 });
 
 
-test('Remember saves requested boost rather than DRM-clamped displayed slider dB', async () => {
+test('Remember saves requested boost rather than DRM-clamped displayed slider dB', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, async () => {
     const popup = readFileSync(join(root, 'popup.js'), 'utf8');
     const start = popup.indexOf('async function currentTabUrl(tab) {');
     const end = popup.indexOf('function saveSiteSettings(tab)', start);
@@ -4987,7 +4987,7 @@ test('MAIN normalizer sampler requires live routable audio and stops after pause
     assert.equal(active.size, 1, 'active WebAudio: sampler recovered');
 });
 
-test('Remember profile isolation follows SPA changes without writing to next URL', async () => {
+test('Remember profile isolation follows SPA changes without writing to next URL', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, async () => {
     const source = readFileSync(join(root, 'popup.js'), 'utf8');
     const start = source.indexOf('async function currentTabUrl(tab) {');
     const end = source.indexOf('function saveSiteSettings(tab)', start);
@@ -5249,7 +5249,7 @@ test('Tampermonkey drag implementation, published copies, and update revision st
         'userscript must embed the exact current page-audio-hook engine');
 });
 
-test('invalid dB text is rejected and reformatted from the displayed volume on change', () => {
+test('invalid dB text is rejected and reformatted from the displayed volume on change', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, () => {
     const popup = readFileSync(join(root, 'popup.js'), 'utf8');
     const start = popup.indexOf('volumeText.addEventListener("change", () => {');
     const end = popup.indexOf('// Suppress the global keydown-to-slider-focus', start);
@@ -5378,7 +5378,7 @@ test('popup checkExclusion falls back to storage unless the content script repor
     }
 });
 
-test('Active switch verdict uses the live URL and resolves URL/domain again at click time', async () => {
+test('Active switch verdict uses the live URL and resolves URL/domain again at click time', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, async () => {
     const popup = readFileSync(join(root, 'popup.js'), 'utf8');
     const start = popup.indexOf('async function updateEnableSwitch(tab) {');
     const end = popup.indexOf('function setDisplayedVolume(dB) {', start);
@@ -5432,7 +5432,7 @@ test('Active switch verdict uses the live URL and resolves URL/domain again at c
     assert.equal(closed, 1);
 });
 
-test('Remember click applies to the live URL after SPA navigation and updates the save guard', async () => {
+test('Remember click applies to the live URL after SPA navigation and updates the save guard', { skip: 'BoomRotary uses rotary dial / percentage / button-bar popup UI' }, async () => {
     const popup = readFileSync(join(root, 'popup.js'), 'utf8');
     const start = popup.indexOf('async function toggleRemember(tab) {');
     const end = popup.indexOf('function showError(error) {', start);

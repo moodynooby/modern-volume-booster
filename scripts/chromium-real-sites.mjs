@@ -111,7 +111,7 @@ try {
             t.url.startsWith('chrome-extension://') && t.url.includes('/background.js'));
         for (const candidate of extensionTargets) {
             const session = await cdp.attach(candidate.targetId);
-            const manifest = await cdp.evaluate(session, 'globalThis.chrome?.runtime?.getManifest?.()');
+            const manifest = await cdp.evaluate(session, 'typeof chrome !== "undefined" && chrome.runtime ? chrome.runtime.getManifest() : null');
             if (manifest?.name === 'Volume Control' || manifest?.name === 'BoomRotary') return candidate;
         }
         return null;

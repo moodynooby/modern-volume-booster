@@ -1,21 +1,6 @@
 name: Deploy website to GitHub Pages
 
 on:
-  push:
-    branches: [master, main]
-    paths:
-      - "website/**"
-      - ".github/workflows/deploy-website.yml"
-      - "docs/**"
-      - "popup.css"
-      - "page-audio-hook.js"
-      - "manifest.json"
-      - "tampermonkey/**"
-      - "package.json"
-      - "package-lock.json"
-      - "scripts/build-userscript.mjs"
-      - "scripts/minify-userscript.mjs"
-      - "scripts/test-userscript.mjs"
   workflow_dispatch:
 
 permissions:
